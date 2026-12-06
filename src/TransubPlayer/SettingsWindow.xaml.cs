@@ -22,9 +22,14 @@ public partial class SettingsWindow : Window
     /// <summary>Obsolete alias — use <see cref="TabModels"/>.</summary>
     public const int TabPresets = TabModels;
 
+    /// <summary>True when the user ran SetupWizardWindow inside Settings and synced wizard changes to _owner.</summary>
+    public bool WizardAppliedChanges { get; private set; }
+
     private readonly AppSettings _owner;
     /// <summary>Editable draft — Cancel discards; Save copies back to <see cref="_owner"/>.</summary>
     private readonly AppSettings _settings;
+    /// <summary>Snapshot produced by SetupWizardWindow; committed to <see cref="_owner"/> only after SettingsWindow closes.</summary>
+    private AppSettings? _pendingWizardSnapshot;
     private bool _busy;
     private bool _syncingSubUi;
     private bool _uiLangBoxSync;
@@ -32,6 +37,7 @@ public partial class SettingsWindow : Window
     private string _uiLangSyncAnchor = UiLanguages.Auto;
     private string _lastContentSubMode = "zh";
     private CancellationTokenSource? _packCts;
+    private CancellationTokenSource? _externalApiTestCts;
     private AsrPipeline? _packAsr;
     private readonly Dictionary<string, CheckBox> _associationBoxes = new(StringComparer.OrdinalIgnoreCase);
 
@@ -237,6 +243,12 @@ public partial class SettingsWindow : Window
 
         HfBox.Text = _settings.HfEndpoint;
         TranslateUrlBox.Text = _settings.TranslateUrl;
+        ExternalTranslateApiEnabledBox.IsChecked = _settings.ExternalTranslateApiEnabled;
+        ExternalTranslateBaseUrlBox.Text = _settings.ExternalTranslateApiBaseUrl ?? "";
+        ExternalTranslateModelBox.Text = _settings.ExternalTranslateApiModel ?? "";
+        ExternalTranslateApiKeyBox.Password = _settings.ExternalTranslateApiKey ?? "";
+        ExternalTranslateHeadersBox.Text = _settings.ExternalTranslateApiHeaders ?? "";
+        RefreshExternalTranslateUi();
         PopulateAsrBackendBox();
         SelectComboValue(AsrBackendBox, AsrBackends.Normalize(_settings.AsrBackend), AsrBackends.Auto);
         PopulateAsrGpuDeviceBox();
@@ -401,10 +413,20 @@ public partial class SettingsWindow : Window
             "Settings.Advanced.EmbeddedStatus",
             AsrBackends.DisplayName(_settings.AsrBackend),
             models);
-        PackStatusLabel.Text =
-            $"{turbo} · "
-            + $"{(llama ? Loc.Get("Settings.PackStatus.LlamaReady") : Loc.Get("Settings.PackStatus.LlamaMissing"))} · "
-            + $"{(gguf ? Loc.Get("Settings.PackStatus.GgufReady") : Loc.Get("Settings.PackStatus.GgufMissing"))}";
+        if (_settings.ExternalTranslateApiEnabled)
+        {
+            var extStatus = TranslateClient.IsExternalApiConfigured(_settings)
+                ? Loc.Format("Settings.ExternalApi.ModelsTabActive", _settings.ExternalTranslateApiModel.Trim())
+                : Loc.Get("Settings.ExternalApi.NotConfigured");
+            PackStatusLabel.Text = $"{turbo} · {extStatus}";
+        }
+        else
+        {
+            PackStatusLabel.Text =
+                $"{turbo} · "
+                + $"{(llama ? Loc.Get("Settings.PackStatus.LlamaReady") : Loc.Get("Settings.PackStatus.LlamaMissing"))} · "
+                + $"{(gguf ? Loc.Get("Settings.PackStatus.GgufReady") : Loc.Get("Settings.PackStatus.GgufMissing"))}";
+        }
 
         var caps = AsrRuntime.EnrichCapabilities(EngineCapabilities.ForEmbedded(models), _settings);
         if (EngineCapsLabel is not null)
@@ -434,6 +456,16 @@ public partial class SettingsWindow : Window
         _settings.HfEndpoint = HfEndpoints.NormalizeOrDefault(HfBox.Text);
         _settings.UpdateSource = AppUpdateEndpoints.Normalize(UpdateSourceBox.SelectedValue as string);
         _settings.CheckUpdatesOnStartup = CheckUpdatesOnStartupBox.IsChecked == true;
+        if (ExternalTranslateApiEnabledBox is not null)
+            _settings.ExternalTranslateApiEnabled = ExternalTranslateApiEnabledBox.IsChecked == true;
+        if (ExternalTranslateBaseUrlBox is not null)
+            _settings.ExternalTranslateApiBaseUrl = ExternalTranslateBaseUrlBox.Text.Trim();
+        if (ExternalTranslateModelBox is not null)
+            _settings.ExternalTranslateApiModel = ExternalTranslateModelBox.Text.Trim();
+        if (ExternalTranslateApiKeyBox is not null)
+            _settings.ExternalTranslateApiKey = ExternalTranslateApiKeyBox.Password ?? "";
+        if (ExternalTranslateHeadersBox is not null)
+            _settings.ExternalTranslateApiHeaders = ExternalTranslateHeadersBox.Text ?? "";
     }
 
     private void SnapshotAll()
@@ -693,16 +725,25 @@ public partial class SettingsWindow : Window
 
         if (MtCardStatusLabel is not null)
         {
-            var sizeHint = TranslateModels.ResolveSpec(_settings.TranslateModelId).SizeHint;
-            MtCardStatusLabel.Text = (llamaOk, summary.HasGguf) switch
+            if (_settings.ExternalTranslateApiEnabled)
             {
-                (true, true) => TransubSharedAssets.DescribeReuse(_settings).TranslateModel
-                    ? Loc.Get("Settings.Models.Status.TranslateReadyShared")
-                    : Loc.Get("Settings.Models.Status.TranslateReady"),
-                (true, false) => Loc.Format("Settings.Models.Status.TranslatePartialSized", sizeHint),
-                (false, true) => Loc.Get("Settings.Models.Status.TranslateRuntimeMissing"),
-                _ => Loc.Format("Settings.Models.Status.TranslateMissingSized", sizeHint),
-            };
+                MtCardStatusLabel.Text = TranslateClient.IsExternalApiConfigured(_settings)
+                    ? Loc.Format("Settings.ExternalApi.ModelsTabActive", _settings.ExternalTranslateApiModel.Trim())
+                    : Loc.Get("Settings.ExternalApi.NotConfigured");
+            }
+            else
+            {
+                var sizeHint = TranslateModels.ResolveSpec(_settings.TranslateModelId).SizeHint;
+                MtCardStatusLabel.Text = (llamaOk, summary.HasGguf) switch
+                {
+                    (true, true) => TransubSharedAssets.DescribeReuse(_settings).TranslateModel
+                        ? Loc.Get("Settings.Models.Status.TranslateReadyShared")
+                        : Loc.Get("Settings.Models.Status.TranslateReady"),
+                    (true, false) => Loc.Format("Settings.Models.Status.TranslatePartialSized", sizeHint),
+                    (false, true) => Loc.Get("Settings.Models.Status.TranslateRuntimeMissing"),
+                    _ => Loc.Format("Settings.Models.Status.TranslateMissingSized", sizeHint),
+                };
+            }
         }
 
         var canInstall = !_busy && report.HasGaps;
@@ -732,10 +773,17 @@ public partial class SettingsWindow : Window
             DeleteQualityButton.Content = Loc.Format("Settings.Models.DeleteNamed", asrName);
             DeleteQualityButton.IsEnabled = !_busy && summary.HasPreferredAsr;
         }
+        var extOn = _settings.ExternalTranslateApiEnabled;
         if (InstallTranslateButton is not null)
-            InstallTranslateButton.IsEnabled = !_busy && (!summary.HasGguf || !llamaOk);
+            InstallTranslateButton.IsEnabled = !_busy && !extOn && (!summary.HasGguf || !llamaOk);
+        if (ManualInstallTranslateButton is not null)
+            ManualInstallTranslateButton.IsEnabled = !_busy && !extOn;
         if (DeleteTranslateButton is not null)
             DeleteTranslateButton.IsEnabled = !_busy && summary.HasGguf;
+        if (InstallLlamaButton is not null)
+            InstallLlamaButton.IsEnabled = !_busy && !extOn;
+        if (ManualInstallLlamaButton is not null)
+            ManualInstallLlamaButton.IsEnabled = !_busy && !extOn;
 
         if (PresetStatusLabel is null || _busy)
             return;
@@ -807,13 +855,31 @@ public partial class SettingsWindow : Window
         => RunManualInstallForKinds(SetPackStatus, PresetGapKind.AsrModel);
 
     private void ManualInstallTranslate_Click(object sender, RoutedEventArgs e)
-        => RunManualInstallForKinds(
+    {
+        SnapshotEngineFields();
+        if (_settings.ExternalTranslateApiEnabled)
+        {
+            SetPackStatus(Loc.Get("Settings.ExternalApi.LocalInstallSkipped"));
+            return;
+        }
+
+        RunManualInstallForKinds(
             SetPackStatus,
             PresetGapKind.GgufModel,
             PresetGapKind.LlamaRuntime);
+    }
 
     private void ManualInstallLlama_Click(object sender, RoutedEventArgs e)
-        => RunManualInstallForKinds(SetPackStatus, PresetGapKind.LlamaRuntime);
+    {
+        SnapshotEngineFields();
+        if (_settings.ExternalTranslateApiEnabled)
+        {
+            SetPackStatus(Loc.Get("Settings.ExternalApi.LocalInstallSkipped"));
+            return;
+        }
+
+        RunManualInstallForKinds(SetPackStatus, PresetGapKind.LlamaRuntime);
+    }
 
     /// <summary>
     /// Pack / download progress lives on Advanced (<see cref="PackStatusLabel"/>) and Models
@@ -1300,9 +1366,55 @@ public partial class SettingsWindow : Window
 
     private void RunWizard_Click(object sender, RoutedEventArgs e)
     {
-        SetupWizardWindow.Show(this, _settings);
+        // Keep unsaved external API draft isolated so SetupWizardWindow.Save() never persists uncommitted credentials.
+        // Also do NOT mutate live _owner while this dialog stays open, so background ASR/MT never sees a torn target.
+        SnapshotEngineFields();
+        var draftExt = _settings.GetExternalTranslateConfig();
+        var wizardSettings = (_pendingWizardSnapshot ?? _owner).Clone();
+
+        SetupWizardWindow.Show(this, wizardSettings);
+
+        _pendingWizardSnapshot = wizardSettings;
+        CopyWizardOwnedFields(wizardSettings, _settings);
+        _settings.SetExternalTranslateConfig(draftExt);
+        WizardAppliedChanges = true;
         LoadFromSettings();
+        LoadAssociationState();
+        RefreshDependencyGates();
         RefreshStatus();
+        RefreshModelsTab();
+    }
+
+    /// <summary>
+    /// Called by MainWindow after SettingsWindow closes via Cancel when the user ran SetupWizardWindow inside it.
+    /// Commits only wizard-owned fields to live <see cref="_owner"/> without leaking unsaved external API drafts.
+    /// </summary>
+    public void CommitPendingWizardChangesToOwner()
+    {
+        if (_pendingWizardSnapshot is null)
+            return;
+        CopyWizardOwnedFields(_pendingWizardSnapshot, _owner);
+        _pendingWizardSnapshot = null;
+    }
+
+    private static void CopyWizardOwnedFields(AppSettings src, AppSettings dst)
+    {
+        dst.UiLanguage = src.UiLanguage;
+        dst.HfEndpoint = src.HfEndpoint;
+        dst.ModelsPath = src.ModelsPath;
+        dst.AdvancedLlmPath = src.AdvancedLlmPath;
+        dst.AsrModel = src.AsrModel;
+        dst.TranslateEnabled = src.TranslateEnabled;
+        dst.TranslateTarget = src.TranslateTarget;
+        dst.AutoPlayOnOpen = src.AutoPlayOnOpen;
+        dst.AutoStartPreview = src.AutoStartPreview;
+        dst.PreferExternalSubtitle = src.PreferExternalSubtitle;
+        dst.FetchSubtitleFromSubtitleCat = src.FetchSubtitleFromSubtitleCat;
+        dst.PlayImmediatelyOnOpen = src.PlayImmediatelyOnOpen;
+        dst.WaitForFirstZhBeforePlay = src.WaitForFirstZhBeforePlay;
+        dst.WaitForZhMinutes = src.WaitForZhMinutes;
+        dst.AssociatedExtensions = [.. src.AssociatedExtensions];
+        dst.DismissedTips = [.. src.DismissedTips];
     }
 
     private void BrowseGlossary_Click(object sender, RoutedEventArgs e)
@@ -1348,6 +1460,13 @@ public partial class SettingsWindow : Window
 
     private void InstallLlama_Click(object sender, RoutedEventArgs e)
     {
+        SnapshotEngineFields();
+        if (_settings.ExternalTranslateApiEnabled)
+        {
+            SetPackStatus(Loc.Get("Settings.ExternalApi.LocalInstallSkipped"));
+            return;
+        }
+
         RunBusyDownload(
             Loc.Get("DownloadProgress.LlamaHeading"),
             async (status, ct) =>
@@ -1366,6 +1485,12 @@ public partial class SettingsWindow : Window
     {
         SnapshotEngineFields();
         SnapshotModelsFields();
+        if (_settings.ExternalTranslateApiEnabled)
+        {
+            SetPackStatus(Loc.Get("Settings.ExternalApi.LocalInstallSkipped"));
+            return;
+        }
+
         RunBusyDownload(
             Loc.Get("DownloadProgress.GgufHeading"),
             async (status, ct) =>
@@ -1426,6 +1551,97 @@ public partial class SettingsWindow : Window
         try { asr?.Dispose(); } catch { /* ignore */ }
     }
 
+    private void ExternalTranslateApiBox_Changed(object sender, RoutedEventArgs e)
+    {
+        RefreshExternalTranslateUi();
+        if (!IsLoaded) return;
+        RefreshStatus();
+        RefreshModelsTab();
+    }
+
+    private void RefreshExternalTranslateUi()
+    {
+        var enabled = ExternalTranslateApiEnabledBox?.IsChecked == true;
+        var testing = _externalApiTestCts is not null;
+        if (ExternalTranslateBaseUrlBox is not null)
+            ExternalTranslateBaseUrlBox.IsEnabled = enabled;
+        if (ExternalTranslateModelBox is not null)
+            ExternalTranslateModelBox.IsEnabled = enabled;
+        if (ExternalTranslateApiKeyBox is not null)
+            ExternalTranslateApiKeyBox.IsEnabled = enabled;
+        if (ExternalTranslateHeadersBox is not null)
+            ExternalTranslateHeadersBox.IsEnabled = enabled;
+        if (TestExternalTranslateButton is not null)
+            TestExternalTranslateButton.IsEnabled = enabled && !testing;
+        if (InstallLlamaButton is not null)
+            InstallLlamaButton.IsEnabled = !_busy && !enabled;
+        if (ManualInstallLlamaButton is not null)
+            ManualInstallLlamaButton.IsEnabled = !_busy && !enabled;
+        if (ManualInstallTranslateButton is not null)
+            ManualInstallTranslateButton.IsEnabled = !_busy && !enabled;
+        if (InstallTranslateButton is not null && enabled)
+            InstallTranslateButton.IsEnabled = false;
+    }
+
+    private async void TestExternalTranslate_Click(object sender, RoutedEventArgs e)
+    {
+        if (ExternalTranslateApiEnabledBox?.IsChecked != true)
+            return;
+
+        var baseUrl = (ExternalTranslateBaseUrlBox?.Text ?? "").Trim();
+        var model = (ExternalTranslateModelBox?.Text ?? "").Trim();
+        var apiKey = ExternalTranslateApiKeyBox?.Password ?? "";
+        var customHeaders = ExternalTranslateHeadersBox?.Text ?? "";
+
+        if (!TranslateClient.TryBuildEndpoints(baseUrl, out _, out _) || string.IsNullOrWhiteSpace(model))
+        {
+            if (ExternalTranslateTestStatusLabel is not null)
+                ExternalTranslateTestStatusLabel.Text = Loc.Get("Settings.ExternalApi.NotConfigured");
+            return;
+        }
+
+        _externalApiTestCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _externalApiTestCts = cts;
+        RefreshExternalTranslateUi();
+        if (ExternalTranslateTestStatusLabel is not null)
+            ExternalTranslateTestStatusLabel.Text = Loc.Get("Settings.ExternalApi.Testing");
+
+        try
+        {
+            using var client = new TranslateClient(baseUrl, model, apiKey, isExternal: true, customHeaders: customHeaders);
+            var result = await client.TestConnectionAsync(cts.Token).ConfigureAwait(true);
+            if (!ReferenceEquals(_externalApiTestCts, cts))
+                return;
+
+            if (ExternalTranslateTestStatusLabel is not null)
+            {
+                ExternalTranslateTestStatusLabel.Text = result.Success
+                    ? Loc.Format("Settings.ExternalApi.TestOk", result.ElapsedMs, result.Preview ?? "")
+                    : Loc.Format("Settings.ExternalApi.TestFail", result.Message);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // window closing or superseded by a newer test click
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(_externalApiTestCts, cts) && ExternalTranslateTestStatusLabel is not null)
+                ExternalTranslateTestStatusLabel.Text = Loc.Format("Settings.ExternalApi.TestFail", ex.Message);
+        }
+        finally
+        {
+            if (ReferenceEquals(_externalApiTestCts, cts))
+            {
+                _externalApiTestCts = null;
+                RefreshExternalTranslateUi();
+            }
+
+            cts.Dispose();
+        }
+    }
+
     private void SettingsWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         if (_busy || ModelDownloadActivity.IsActive)
@@ -1443,6 +1659,7 @@ public partial class SettingsWindow : Window
             }
         }
 
+        _externalApiTestCts?.Cancel();
         _packCts?.Cancel();
         DisposePackAsr();
     }

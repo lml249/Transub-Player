@@ -121,6 +121,12 @@ internal sealed class LlamaServerProcess : IDisposable
         IReadOnlyList<string>? preferredModels,
         bool preferCpu)
     {
+        if (settings.GetExternalTranslateConfig().Enabled)
+        {
+            Stop();
+            return;
+        }
+
         var modelId = TranslateModels.Normalize(settings.TranslateModelId);
         var preferred = preferredModels is { Count: > 0 }
             ? preferredModels
@@ -170,6 +176,12 @@ internal sealed class LlamaServerProcess : IDisposable
             }
         }
 
+        if (settings.GetExternalTranslateConfig().Enabled)
+        {
+            Stop();
+            return;
+        }
+
         var root = FindAdvancedLlmRoot(settings);
         if (root is null)
             throw new InvalidOperationException(
@@ -201,6 +213,12 @@ internal sealed class LlamaServerProcess : IDisposable
                 : $"翻译端口 {blocked} 已被其他程序占用（非 llama-server），改用 {port}");
         }
 
+        if (settings.GetExternalTranslateConfig().Enabled)
+        {
+            Stop();
+            return;
+        }
+
         // Prefer GPU; when ASR already holds VRAM, try CPU first to avoid multi-minute ngl retries.
         // Locals survive Stop() — Stop only kills the process, not the chosen exe/GGUF paths.
         var exe = ExePath ?? throw new InvalidOperationException("llama-server 路径未解析");
@@ -211,6 +229,8 @@ internal sealed class LlamaServerProcess : IDisposable
         {
             ct.ThrowIfCancellationRequested();
             Stop();
+            if (settings.GetExternalTranslateConfig().Enabled)
+                return;
             try
             {
                 StartOnce(exe, model, port, ngl, log);

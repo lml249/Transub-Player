@@ -589,10 +589,20 @@ public partial class MainWindow : Window
         var prevTranslateTarget = _settings.TranslateTarget;
         var prevAsrModel = _settings.AsrModel;
         var prevTranslateModelId = _settings.TranslateModelId;
+        var prevExternalApiEnabled = _settings.ExternalTranslateApiEnabled;
+        var prevExternalApiBaseUrl = _settings.ExternalTranslateApiBaseUrl;
+        var prevExternalApiKey = _settings.ExternalTranslateApiKey;
+        var prevExternalApiModel = _settings.ExternalTranslateApiModel;
+        var prevExternalApiHeaders = _settings.ExternalTranslateApiHeaders;
 
         var win = new SettingsWindow(_settings, selectedTab) { Owner = this };
-        if (win.ShowDialog() != true)
-            return;
+        var accepted = win.ShowDialog() == true;
+        if (!accepted)
+        {
+            if (!win.WizardAppliedChanges)
+                return;
+            win.CommitPendingWizardChangesToOwner();
+        }
 
         ApplySettingsFromDisk();
         SyncLanShareAfterSettings();
@@ -605,7 +615,12 @@ public partial class MainWindow : Window
             prevTranslateEnabled,
             prevTranslateTarget,
             prevAsrModel,
-            prevTranslateModelId);
+            prevTranslateModelId,
+            prevExternalApiEnabled,
+            prevExternalApiBaseUrl,
+            prevExternalApiKey,
+            prevExternalApiModel,
+            prevExternalApiHeaders);
     }
 
     private async Task ApplySettingsSideEffectsSafeAsync(
@@ -617,7 +632,12 @@ public partial class MainWindow : Window
         bool prevTranslateEnabled,
         string prevTranslateTarget,
         string? prevAsrModel = null,
-        string? prevTranslateModelId = null)
+        string? prevTranslateModelId = null,
+        bool? prevExternalApiEnabled = null,
+        string? prevExternalApiBaseUrl = null,
+        string? prevExternalApiKey = null,
+        string? prevExternalApiModel = null,
+        string? prevExternalApiHeaders = null)
     {
         if (_preview is null) return;
         try
@@ -631,7 +651,12 @@ public partial class MainWindow : Window
                 prevTranslateEnabled,
                 prevTranslateTarget,
                 prevAsrModel,
-                prevTranslateModelId).ConfigureAwait(false);
+                prevTranslateModelId,
+                prevExternalApiEnabled,
+                prevExternalApiBaseUrl,
+                prevExternalApiKey,
+                prevExternalApiModel,
+                prevExternalApiHeaders).ConfigureAwait(false);
             await Dispatcher.InvokeAsync(() =>
             {
                 if (_preview is null) return;

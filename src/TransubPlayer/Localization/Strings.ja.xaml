@@ -1259,4 +1259,23 @@ EN／原文／二か国語 1/2/3（訳文ターゲット＝英語時）· 字幕
 プレイリスト L · 前／次 P/N · ミュート M · スクリーンショット S · 区間切り出し C
 速度ループ／リセット [ / ] · フルスクリーン F/F11/Enter · 最前面 T · ヘルプ F1</sys:String>
 
+    <sys:String x:Key="Str.Settings.ExternalApi.Title">外部翻訳 API（OpenAI 互換）</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.Hint">有効にすると、ローカルの llama-server と GGUF モデルの代わりに外部の OpenAI 互換 API で字幕をリアルタイム翻訳し、Whisper とのローカル GPU 競合を回避します。</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.Enable">ローカル翻訳モデルの代わりに外部 OpenAI 互換 API を使用する</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.BaseUrl">API Base URL</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.Model">モデル名（Model）</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ApiKey">API Key（任意）</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.EndpointHint">ルート URL（例: https://api.deepseek.com）、バージョン付きパス（例: .../v1 や .../api/v3）、または完全な .../chat/completions エンドポイントを指定できます。</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.TestButton">接続テスト</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.Testing">外部翻訳 API をテスト中…</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.TestOk">接続成功（{0} ms）：{1}</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.TestFail">接続失敗：{0}</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.NotConfigured">外部翻訳 API の設定が不完全です（有効な Base URL とモデル名を入力してください）。</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ModelsTabActive">外部翻訳 API が有効（{0}）のため、ローカル翻訳モデルのダウンロードは不要です。</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.Headers">カスタム HTTP ヘッダー（任意）</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.HeadersHint">不要な場合は空欄のままで構いません。1 行ごとに Header-Name: Value（JSON オブジェクトも可）、例: User-Agent: opencode/1.0。</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.LocalInstallSkipped">外部翻訳 API が有効なため、ローカル翻訳モデルのダウンロード・インストールは不要です。</sys:String>
+    <sys:String x:Key="Str.Wizard.Install.MtExternalReady">翻訳：外部 API を使用（準備完了）</sys:String>
+    <sys:String x:Key="Str.Wizard.Install.MtExternalIncomplete">翻訳：外部 API を使用（設定 → 詳細で URL とモデルを入力してください）</sys:String>
+
 </ResourceDictionary>

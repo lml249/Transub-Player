@@ -26,7 +26,11 @@ internal sealed class PreviewSubtitleSync : IDisposable
     private readonly Action _reloadSub;
     private readonly Func<string> _buildStatusLine;
     private readonly Action? _onZhFrontierProgress;
-    private readonly Action? _onZhTranslationFailed;
+    private readonly Action<long?>? _onZhTranslationFailed;
+    private readonly Func<long>? _getTranslateEpoch;
+    private readonly Func<long, bool>? _onLocalTranslateFailed;
+    private readonly Func<long, long, ExternalTranslateConfig, bool, bool>? _onExternalTranslateFailed;
+    private readonly Action? _onExternalTranslateSucceeded;
 
     private FileSystemWatcher? _watcher;
     private System.Timers.Timer? _debounce;
@@ -38,8 +42,10 @@ internal sealed class PreviewSubtitleSync : IDisposable
     private readonly ConcurrentDictionary<string, byte> _mtSkip = new();
     private readonly List<Cue> _cues = [];
     private readonly object _cueLock = new();
-    private int _translateBusy; // 0 = idle, 1 = busy (Interlocked)
-    private int _mtKickPending;
+    private readonly object _mtScheduleLock = new();
+    private string _cuesTarget = TranslateTargets.Zh;
+    private bool _translateRunning;
+    private bool _mtKickQueued;
     private bool _usingExistingSub;
     private string? _lastDisplayFp;
     private string? _loadedDisplayPath;
@@ -75,9 +81,14 @@ internal sealed class PreviewSubtitleSync : IDisposable
         Action reloadSub,
         Func<string> buildStatusLine,
         Action? onZhFrontierProgress = null,
-        Action? onZhTranslationFailed = null)
+        Action<long?>? onZhTranslationFailed = null,
+        Func<long>? getTranslateEpoch = null,
+        Func<long, bool>? onLocalTranslateFailed = null,
+        Func<long, long, ExternalTranslateConfig, bool, bool>? onExternalTranslateFailed = null,
+        Action? onExternalTranslateSucceeded = null)
     {
         _settings = settings;
+        _cuesTarget = TranslateTargets.Normalize(settings.TranslateTarget);
         _status = status;
         _log = log;
         _stateChanged = stateChanged;
@@ -94,16 +105,23 @@ internal sealed class PreviewSubtitleSync : IDisposable
         _buildStatusLine = buildStatusLine;
         _onZhFrontierProgress = onZhFrontierProgress;
         _onZhTranslationFailed = onZhTranslationFailed;
+        _getTranslateEpoch = getTranslateEpoch;
+        _onLocalTranslateFailed = onLocalTranslateFailed;
+        _onExternalTranslateFailed = onExternalTranslateFailed;
+        _onExternalTranslateSucceeded = onExternalTranslateSucceeded;
     }
 
     public void Reset()
     {
         ClearCueState();
         _usingExistingSub = false;
-        _sourceSrt = null;
-        _zhSrt = null;
-        _dualSrt = null;
-        _displaySrt = null;
+        lock (_cueLock)
+        {
+            _sourceSrt = null;
+            _zhSrt = null;
+            _dualSrt = null;
+            _displaySrt = null;
+        }
     }
 
     /// <summary>
@@ -121,9 +139,16 @@ internal sealed class PreviewSubtitleSync : IDisposable
         StopWatching();
         CancelDeferredReload();
         ReplaceMtCts();
-        Interlocked.Exchange(ref _translateBusy, 0);
-        Interlocked.Exchange(ref _mtKickPending, 0);
-        lock (_cueLock) _cues.Clear();
+        lock (_mtScheduleLock)
+        {
+            _translateRunning = false;
+            _mtKickQueued = false;
+        }
+        lock (_cueLock)
+        {
+            _cues.Clear();
+            _cuesTarget = TranslateTargets.Normalize(_settings.TranslateTarget);
+        }
         _translated.Clear();
         _mtSkip.Clear();
         CueCount = 0;
@@ -140,10 +165,13 @@ internal sealed class PreviewSubtitleSync : IDisposable
 
     public void SetOutputPaths(string source, string zh, string dual, string display)
     {
-        _sourceSrt = source;
-        _zhSrt = zh;
-        _dualSrt = dual;
-        _displaySrt = display;
+        lock (_cueLock)
+        {
+            _sourceSrt = source;
+            _zhSrt = zh;
+            _dualSrt = dual;
+            _displaySrt = display;
+        }
     }
 
     public void WatchSource()
@@ -205,13 +233,23 @@ internal sealed class PreviewSubtitleSync : IDisposable
     {
         if (_usingExistingSub) return;
         List<Cue> snapshot;
+        string snapTarget;
+        string? zhSrt;
+        string? dualSrt;
         lock (_cueLock)
+        {
+            snapTarget = _cuesTarget;
+            zhSrt = _zhSrt;
+            dualSrt = _dualSrt;
             snapshot = _cues.Select(c => new Cue { Index = c.Index, Start = c.Start, End = c.End, Text = c.Text, Zh = c.Zh }).ToList();
+        }
+        if (!string.Equals(snapTarget, TranslateTargets.Normalize(_settings.TranslateTarget), StringComparison.OrdinalIgnoreCase))
+            return;
         if (snapshot.Count == 0 || snapshot.All(c => string.IsNullOrWhiteSpace(c.Zh))) return;
-        if (_zhSrt is not null)
-            SubtitleFile.WriteDisplaySrt(_zhSrt, snapshot, SubtitleDisplayMode.Zh);
-        if (_dualSrt is not null)
-            SubtitleFile.WriteDisplaySrt(_dualSrt, snapshot, SubtitleDisplayMode.Dual);
+        if (zhSrt is not null)
+            SubtitleFile.WriteDisplaySrt(zhSrt, snapshot, SubtitleDisplayMode.Zh);
+        if (dualSrt is not null)
+            SubtitleFile.WriteDisplaySrt(dualSrt, snapshot, SubtitleDisplayMode.Dual);
     }
 
     /// <summary>Write translation cache so reopen / prefetch can restore Zh without re-MT.</summary>
@@ -219,9 +257,15 @@ internal sealed class PreviewSubtitleSync : IDisposable
     {
         if (_usingExistingSub || string.IsNullOrWhiteSpace(mediaPath)) return;
         List<Cue> snapshot;
+        string snapTarget;
         lock (_cueLock)
+        {
+            snapTarget = _cuesTarget;
             snapshot = _cues.Select(c => new Cue { Index = c.Index, Start = c.Start, End = c.End, Text = c.Text, Zh = c.Zh }).ToList();
-        PlaylistPrefetch.SaveTranslationCache(mediaPath, _settings.TranslateTarget, snapshot);
+        }
+        if (!string.Equals(snapTarget, TranslateTargets.Normalize(_settings.TranslateTarget), StringComparison.OrdinalIgnoreCase))
+            return;
+        PlaylistPrefetch.SaveTranslationCache(mediaPath, snapTarget, snapshot);
     }
 
     public void MergeZhCache(string mediaPath)
@@ -229,7 +273,8 @@ internal sealed class PreviewSubtitleSync : IDisposable
         if (_disposed) return;
         lock (_cueLock)
         {
-            PlaylistPrefetch.ApplyTranslationCache(_cues, mediaPath, _settings.TranslateTarget);
+            _cuesTarget = TranslateTargets.Normalize(_settings.TranslateTarget);
+            PlaylistPrefetch.ApplyTranslationCache(_cues, mediaPath, _cuesTarget);
             RebuildTranslatedKeys();
             TranslatedCount = CountRealTranslations(_cues);
             RecalcFrontiers();
@@ -301,12 +346,16 @@ internal sealed class PreviewSubtitleSync : IDisposable
     public void ClearTranslations()
     {
         ReplaceMtCts();
-        Interlocked.Exchange(ref _translateBusy, 0);
-        Interlocked.Exchange(ref _mtKickPending, 0);
+        lock (_mtScheduleLock)
+        {
+            _translateRunning = false;
+            _mtKickQueued = false;
+        }
         CancelDeferredReload();
         _reloadPending = false;
         lock (_cueLock)
         {
+            _cuesTarget = TranslateTargets.Normalize(_settings.TranslateTarget);
             foreach (var c in _cues)
                 c.Zh = null;
             _translated.Clear();
@@ -380,28 +429,72 @@ internal sealed class PreviewSubtitleSync : IDisposable
         return false;
     }
 
+    private bool IsTranslateBusy()
+    {
+        lock (_mtScheduleLock)
+            return _translateRunning;
+    }
+
     /// <summary>After target change: drain MT queue until every cue is retried or skipped.</summary>
     public async Task RetranslateDrainAsync(CancellationToken ct)
     {
         if (_disposed || !_wantsPreviewMt()) return;
         const int maxRounds = 512;
+        // Wait longer than TranslateClient's 90s request timeout so slow in-flight cloud LLM batches
+        // are never mistaken for "no progress" and truncated early.
+        const int maxWaitTicks = 1900; // 1900 * 50ms = 95s
+        var staleRounds = 0;
         for (var round = 0; round < maxRounds; round++)
         {
             ct.ThrowIfCancellationRequested();
             if (_disposed || !_wantsPreviewMt()) return;
 
-            await TryTranslatePendingAsync().ConfigureAwait(false);
-            for (var w = 0; w < 240 && Volatile.Read(ref _translateBusy) != 0; w++)
+            for (var w = 0; w < maxWaitTicks && IsTranslateBusy(); w++)
             {
                 ct.ThrowIfCancellationRequested();
                 await Task.Delay(50, ct).ConfigureAwait(false);
             }
+
+            if (IsTranslateBusy())
+                continue;
 
             lock (_cueLock)
             {
                 if (SelectPendingForMt(1).Count == 0)
                     break;
             }
+
+            var beforeTranslated = TranslatedCount;
+            var beforeSkipped = _mtSkip.Count;
+            await TryTranslatePendingAsync().ConfigureAwait(false);
+            for (var w = 0; w < maxWaitTicks && IsTranslateBusy(); w++)
+            {
+                ct.ThrowIfCancellationRequested();
+                await Task.Delay(50, ct).ConfigureAwait(false);
+            }
+
+            if (IsTranslateBusy())
+                continue;
+
+            if (_getTranslateReady() != true)
+                break;
+
+            lock (_cueLock)
+            {
+                if (SelectPendingForMt(1).Count == 0)
+                    break;
+            }
+
+            if (TranslatedCount > beforeTranslated || _mtSkip.Count > beforeSkipped)
+            {
+                staleRounds = 0;
+                continue;
+            }
+
+            staleRounds++;
+            if (staleRounds >= 3)
+                break;
+            await Task.Delay(500, ct).ConfigureAwait(false);
         }
     }
 
@@ -422,10 +515,16 @@ internal sealed class PreviewSubtitleSync : IDisposable
     public async Task TryTranslatePendingAsync()
     {
         if (_disposed || !_wantsPreviewMt()) return;
-        if (Interlocked.CompareExchange(ref _translateBusy, 1, 0) != 0)
+        lock (_mtScheduleLock)
         {
-            Interlocked.Exchange(ref _mtKickPending, 1);
-            return;
+            if (_translateRunning)
+            {
+                _mtKickQueued = true;
+                return;
+            }
+
+            _translateRunning = true;
+            _mtKickQueued = false;
         }
         var mtCts = _mtCts;
         var mtCt = mtCts.Token;
@@ -437,12 +536,26 @@ internal sealed class PreviewSubtitleSync : IDisposable
 
         if (pending.Count == 0)
         {
-            Interlocked.Exchange(ref _translateBusy, 0);
-        Interlocked.Exchange(ref _mtKickPending, 0);
+            var rerunEmpty = false;
+            lock (_mtScheduleLock)
+            {
+                if (ReferenceEquals(mtCts, _mtCts))
+                {
+                    _translateRunning = false;
+                    rerunEmpty = _mtKickQueued && !_disposed && !mtCt.IsCancellationRequested;
+                    _mtKickQueued = false;
+                }
+            }
+
+            if (rerunEmpty)
+                _ = TryTranslatePendingAsync();
             return;
         }
 
         var drainMore = false;
+        ExternalTranslateConfig? activeExtCfg = null;
+        long batchEpoch = 0;
+        long requestExtVersion = 0;
         try
         {
             if (_getTranslateReady() != true)
@@ -452,22 +565,54 @@ internal sealed class PreviewSubtitleSync : IDisposable
             {
                 _status(_buildStatusLine());
                 if (TranslatedCount == 0)
-                    _onZhTranslationFailed?.Invoke();
+                    _onZhTranslationFailed?.Invoke(null);
                 return;
             }
 
-            using var translate = TranslateClient.ForUrl(_settings.TranslateUrl);
+            batchEpoch = _getTranslateEpoch?.Invoke() ?? 0;
+            requestExtVersion = _settings.ExternalTranslateVersion;
+            var extCfg = _settings.GetExternalTranslateConfig();
+            activeExtCfg = extCfg;
+            using var translate = extCfg.Enabled
+                ? TranslateClient.ForConfig(extCfg)
+                : TranslateClient.ForUrl(_settings.TranslateUrl);
             var route = _getMtRoute();
+            var batchTarget = TranslateTargets.Normalize(route.Target);
             var profile = _getContentProfile();
             var raw = await translate.TranslateBatchAsync(
                 pending.Select(c => c.Text).ToList(), mtCt, route, profile, _settings.TranslateModelId).ConfigureAwait(false);
             if (_disposed || mtCt.IsCancellationRequested || !ReferenceEquals(mtCts, _mtCts)) return;
+
+            // Drop late response completely if epoch or external config changed in flight — never pollute _mtSkip.
+            var curEpoch = _getTranslateEpoch?.Invoke() ?? 0;
+            var curExt = _settings.GetExternalTranslateConfig();
+            var configSuperseded = batchEpoch != curEpoch
+                || (extCfg.Enabled
+                    && (requestExtVersion != _settings.ExternalTranslateVersion
+                        || !curExt.Enabled
+                        || ExternalTranslateConfig.HasEffectiveChange(extCfg, curExt)))
+                || (!extCfg.Enabled && curExt.Enabled);
+            if (configSuperseded)
+            {
+                if (_wantsPreviewMt())
+                    drainMore = true;
+                return;
+            }
+
+            if (extCfg.Enabled)
+                _onExternalTranslateSucceeded?.Invoke();
             var map = TranslateClient.ParseNumbered(raw, pending.Count);
             if (map.Count == 0)
                 _log("翻译模型返回无法解析：" + raw.Replace('\n', ' ')[..Math.Min(180, raw.Length)]);
             var applied = 0;
             lock (_cueLock)
             {
+                if (!string.Equals(batchTarget, _cuesTarget, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(batchTarget, TranslateTargets.Normalize(_settings.TranslateTarget), StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
                 var byKey = new Dictionary<string, Cue>(_cues.Count);
                 foreach (var c in _cues)
                     byKey.TryAdd(Key(c), c);
@@ -483,7 +628,7 @@ internal sealed class PreviewSubtitleSync : IDisposable
                         continue;
                     }
 
-                    if (PreviewTextSanitize.LooksLikeWrongTargetScript(zh, _settings.TranslateTarget))
+                    if (PreviewTextSanitize.LooksLikeWrongTargetScript(zh, batchTarget))
                     {
                         _log("翻译模型返回与目标语言不符的文本，已跳过");
                         _mtSkip[Key(pending[i])] = 1;
@@ -527,33 +672,67 @@ internal sealed class PreviewSubtitleSync : IDisposable
         {
             // reset or shutdown
         }
+        catch (ExternalTranslateException ex)
+        {
+            if (_disposed) return;
+            _log(ex.Message);
+            var tripped = activeExtCfg is not null
+                && activeExtCfg.Enabled
+                && (_onExternalTranslateFailed?.Invoke(batchEpoch, requestExtVersion, activeExtCfg, ex.IsFatal) ?? false);
+            if (tripped && batchEpoch == (_getTranslateEpoch?.Invoke() ?? 0))
+            {
+                _status("暂显原文 · 翻译失败（可切显示方式）");
+                if (TranslatedCount == 0)
+                    _onZhTranslationFailed?.Invoke(batchEpoch);
+            }
+        }
         catch (Exception ex)
         {
             if (_disposed) return;
-            _log("翻译模型：" + ex.Message);
-            _setTranslateReady(false);
-            _status("暂显原文 · 翻译失败（可切显示方式）");
-            if (TranslatedCount == 0)
-                _onZhTranslationFailed?.Invoke();
+            if (activeExtCfg is not null && activeExtCfg.Enabled)
+            {
+                _log("外部翻译 API 请求失败");
+                var tripped = _onExternalTranslateFailed?.Invoke(batchEpoch, requestExtVersion, activeExtCfg, false) ?? false;
+                if (tripped && batchEpoch == (_getTranslateEpoch?.Invoke() ?? 0))
+                {
+                    _status("暂显原文 · 翻译失败（可切显示方式）");
+                    if (TranslatedCount == 0)
+                        _onZhTranslationFailed?.Invoke(batchEpoch);
+                }
+            }
+            else
+            {
+                _log("翻译模型：" + ex.Message);
+                var appliedLocalFail = _onLocalTranslateFailed?.Invoke(batchEpoch) ?? true;
+                if (appliedLocalFail)
+                {
+                    if (_onLocalTranslateFailed is null)
+                        _setTranslateReady(false);
+                    _status("暂显原文 · 翻译失败（可切显示方式）");
+                    if (TranslatedCount == 0)
+                        _onZhTranslationFailed?.Invoke(batchEpoch);
+                }
+            }
         }
         finally
         {
-            // Only clear busy if we still own this MT session (Reset replaces _mtCts).
-            if (ReferenceEquals(mtCts, _mtCts))
-                Interlocked.Exchange(ref _translateBusy, 0);
-        Interlocked.Exchange(ref _mtKickPending, 0);
-        }
+            var rerun = false;
+            lock (_mtScheduleLock)
+            {
+                if (ReferenceEquals(mtCts, _mtCts))
+                {
+                    _translateRunning = false;
+                    var hadKick = _mtKickQueued;
+                    _mtKickQueued = false;
+                    rerun = (drainMore || hadKick)
+                        && !_disposed
+                        && !mtCt.IsCancellationRequested
+                        && (hadKick || _getTranslateReady() != false);
+                }
+            }
 
-        // Continue after clearing busy — calling while busy made the chain a no-op.
-        if (drainMore && !_disposed && !mtCt.IsCancellationRequested && ReferenceEquals(mtCts, _mtCts))
-            _ = TryTranslatePendingAsync();
-        else if (Volatile.Read(ref _mtKickPending) != 0
-                 && !_disposed
-                 && !mtCt.IsCancellationRequested
-                 && ReferenceEquals(mtCts, _mtCts))
-        {
-            Interlocked.Exchange(ref _mtKickPending, 0);
-            _ = TryTranslatePendingAsync();
+            if (rerun)
+                _ = TryTranslatePendingAsync();
         }
     }
 
@@ -846,7 +1025,7 @@ internal sealed class PreviewSubtitleSync : IDisposable
         {
             try
             {
-                for (var i = 0; i < 100 && Volatile.Read(ref _translateBusy) != 0; i++)
+                for (var i = 0; i < 100 && IsTranslateBusy(); i++)
                     await Task.Delay(100).ConfigureAwait(false);
                 await Task.Delay(200).ConfigureAwait(false);
                 old.Dispose();
@@ -910,7 +1089,6 @@ internal sealed class PreviewSubtitleSync : IDisposable
         }
 
         var profile = _getContentProfile();
-        var route = _getMtRoute();
         PreviewTextSanitize.CleanAsrCues(incoming, _settings, profile);
         if (incoming.Count == 0) return;
         lock (_cueLock)
@@ -920,7 +1098,9 @@ internal sealed class PreviewSubtitleSync : IDisposable
             SubtitleFile.MergePreserveZh(_cues, incoming);
             RebuildTranslatedKeys();
             CueCount = _cues.Count;
-            if (route.IsOff)
+            var route = _getMtRoute();
+            if (route.IsOff
+                && string.Equals(TranslateTargets.Normalize(route.Target), _cuesTarget, StringComparison.OrdinalIgnoreCase))
             {
                 foreach (var c in _cues)
                 {

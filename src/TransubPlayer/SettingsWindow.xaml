@@ -811,7 +811,8 @@
                                         <Button x:Name="InstallTranslateButton"
                                                 Content="{loc:Loc Settings.Models.InstallTranslate}"
                                                 Click="DownloadGguf_Click" Margin="0,0,8,0"/>
-                                        <Button Content="{loc:Loc Settings.Presets.Manual}"
+                                        <Button x:Name="ManualInstallTranslateButton"
+                                                Content="{loc:Loc Settings.Presets.Manual}"
                                                 Click="ManualInstallTranslate_Click" Margin="0,0,8,0"/>
                                         <Button Content="{loc:Loc Settings.Advanced.OpenMtDir}"
                                                 Click="OpenAdvancedLlm_Click" Margin="0,0,8,0"/>
@@ -937,12 +938,63 @@
                                 </StackPanel>
                             </Border>
 
+                            <Border Style="{StaticResource Card}">
+                                <StackPanel>
+                                    <TextBlock Style="{StaticResource SectionHeader}" Text="{loc:Loc Settings.ExternalApi.Title}" Margin="0,0,0,6"/>
+                                    <TextBlock Style="{StaticResource Hint}" Text="{loc:Loc Settings.ExternalApi.Hint}"/>
+                                    <CheckBox x:Name="ExternalTranslateApiEnabledBox"
+                                              Content="{loc:Loc Settings.ExternalApi.Enable}"
+                                              Margin="0,4,0,10"
+                                              Checked="ExternalTranslateApiBox_Changed"
+                                              Unchecked="ExternalTranslateApiBox_Changed"/>
+                                    <UniformGrid Columns="2">
+                                        <StackPanel Style="{StaticResource FieldCell}">
+                                            <TextBlock Style="{StaticResource FieldLabel}" Text="{loc:Loc Settings.ExternalApi.BaseUrl}"/>
+                                            <TextBox x:Name="ExternalTranslateBaseUrlBox"/>
+                                        </StackPanel>
+                                        <StackPanel Style="{StaticResource FieldCell}">
+                                            <TextBlock Style="{StaticResource FieldLabel}" Text="{loc:Loc Settings.ExternalApi.Model}"/>
+                                            <TextBox x:Name="ExternalTranslateModelBox"/>
+                                        </StackPanel>
+                                    </UniformGrid>
+                                    <StackPanel Style="{StaticResource FieldCell}" MaxWidth="420" HorizontalAlignment="Left">
+                                        <TextBlock Style="{StaticResource FieldLabel}" Text="{loc:Loc Settings.ExternalApi.ApiKey}"/>
+                                        <PasswordBox x:Name="ExternalTranslateApiKeyBox" Height="{StaticResource FieldHeight}"
+                                                     Padding="{StaticResource FieldPadding}" VerticalContentAlignment="Center"/>
+                                    </StackPanel>
+                                    <TextBlock Style="{StaticResource Hint}" Text="{loc:Loc Settings.ExternalApi.EndpointHint}" Margin="0,0,0,8"/>
+                                    <StackPanel Style="{StaticResource FieldCell}">
+                                        <TextBlock Style="{StaticResource FieldLabel}" Text="{loc:Loc Settings.ExternalApi.Headers}"/>
+                                        <TextBox x:Name="ExternalTranslateHeadersBox"
+                                                 AcceptsReturn="True"
+                                                 TextWrapping="Wrap"
+                                                 MinHeight="64"
+                                                 MaxHeight="110"
+                                                 VerticalScrollBarVisibility="Auto"
+                                                 VerticalContentAlignment="Top"
+                                                 Padding="8,6"/>
+                                        <TextBlock Style="{StaticResource Hint}" Text="{loc:Loc Settings.ExternalApi.HeadersHint}" Margin="0,4,0,0"/>
+                                    </StackPanel>
+                                    <WrapPanel VerticalAlignment="Center">
+                                        <Button x:Name="TestExternalTranslateButton"
+                                                Content="{loc:Loc Settings.ExternalApi.TestButton}"
+                                                Click="TestExternalTranslate_Click"
+                                                Margin="0,0,10,0"/>
+                                        <TextBlock x:Name="ExternalTranslateTestStatusLabel"
+                                                   Style="{StaticResource Hint}"
+                                                   VerticalAlignment="Center"
+                                                   Margin="0"
+                                                   TextWrapping="Wrap"/>
+                                    </WrapPanel>
+                                </StackPanel>
+                            </Border>
+
                             <Border Style="{StaticResource Card}" Margin="0">
                                 <StackPanel>
                                     <TextBlock Style="{StaticResource FieldLabel}" Text="{loc:Loc Settings.Advanced.MtModels}"/>
                                     <WrapPanel Margin="0,0,0,8">
-                                        <Button Content="{loc:Loc Settings.Advanced.InstallLlama}" Click="InstallLlama_Click" Margin="0,0,8,8"/>
-                                        <Button Content="{loc:Loc Settings.Presets.Manual}"
+                                        <Button x:Name="InstallLlamaButton" Content="{loc:Loc Settings.Advanced.InstallLlama}" Click="InstallLlama_Click" Margin="0,0,8,8"/>
+                                        <Button x:Name="ManualInstallLlamaButton" Content="{loc:Loc Settings.Presets.Manual}"
                                                 Click="ManualInstallLlama_Click" Margin="0,0,8,8"/>
                                         <Button x:Name="CancelPackButton" Content="{loc:Loc Settings.Advanced.Cancel}" Click="CancelPack_Click" IsEnabled="False" Margin="0,0,8,8"/>
                                     </WrapPanel>

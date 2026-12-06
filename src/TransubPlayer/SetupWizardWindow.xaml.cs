@@ -296,11 +296,15 @@ public partial class SetupWizardWindow : Window
         _detect = SetupWizard.Detect(_settings);
         MpvStatusLine.Text = Loc.Get(_detect.HasMpv ? "Wizard.Install.MpvReady" : "Wizard.Install.MpvMissing");
         AsrStatusLine.Text = Loc.Get(_detect.HasAsrModel ? "Wizard.Install.AsrReady" : "Wizard.Install.AsrMissing");
-        MtStatusLine.Text = _settings.TranslateEnabled
-            ? Loc.Get(_detect.HasLlamaRuntime && _detect.HasGguf
-                ? "Wizard.Install.MtReady"
-                : "Wizard.Install.MtMissing")
-            : Loc.Get("Wizard.Install.MtSkipped");
+        MtStatusLine.Text = !_settings.TranslateEnabled
+            ? Loc.Get("Wizard.Install.MtSkipped")
+            : _settings.ExternalTranslateApiEnabled
+                ? Loc.Get(TranslateClient.IsExternalApiConfigured(_settings)
+                    ? "Wizard.Install.MtExternalReady"
+                    : "Wizard.Install.MtExternalIncomplete")
+                : Loc.Get(_detect.HasLlamaRuntime && _detect.HasGguf
+                    ? "Wizard.Install.MtReady"
+                    : "Wizard.Install.MtMissing");
 
         var need = SetupWizard.NeedsInstall(_settings);
         DownloadAllButton.Visibility = need && !_busy ? Visibility.Visible : Visibility.Collapsed;
@@ -343,8 +347,17 @@ public partial class SetupWizardWindow : Window
 
         if (_settings.TranslateEnabled)
         {
-            lines.Add(Loc.Get(_detect.HasLlamaRuntime ? "Wizard.Done.MtRuntimeOk" : "Wizard.Done.MtRuntimeMissing"));
-            lines.Add(Loc.Get(_detect.HasGguf ? "Wizard.Done.MtGgufOk" : "Wizard.Done.MtGgufMissing"));
+            if (_settings.ExternalTranslateApiEnabled)
+            {
+                lines.Add(Loc.Get(TranslateClient.IsExternalApiConfigured(_settings)
+                    ? "Wizard.Install.MtExternalReady"
+                    : "Wizard.Install.MtExternalIncomplete"));
+            }
+            else
+            {
+                lines.Add(Loc.Get(_detect.HasLlamaRuntime ? "Wizard.Done.MtRuntimeOk" : "Wizard.Done.MtRuntimeMissing"));
+                lines.Add(Loc.Get(_detect.HasGguf ? "Wizard.Done.MtGgufOk" : "Wizard.Done.MtGgufMissing"));
+            }
         }
         else
         {

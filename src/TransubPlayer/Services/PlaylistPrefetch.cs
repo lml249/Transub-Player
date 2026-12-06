@@ -19,6 +19,10 @@ internal sealed class PlaylistPrefetch
     private readonly Func<CancellationToken, Task> _ensureTranslate;
     private readonly Func<bool> _translateWanted;
     private readonly Func<string?> _liveMediaPath;
+    private readonly Func<bool>? _isTranslateReady;
+    private readonly Func<long>? _getTranslateEpoch;
+    private readonly Func<long, long, ExternalTranslateConfig, bool, bool>? _onExternalTranslateFailed;
+    private readonly Action? _onExternalTranslateSucceeded;
     private readonly object _gate = new();
     private readonly Queue<string> _queue = new();
     private CancellationTokenSource? _cts;
@@ -38,7 +42,11 @@ internal sealed class PlaylistPrefetch
         Func<string, SceneProfile> resolveScene,
         Func<CancellationToken, Task> ensureTranslate,
         Func<bool> translateWanted,
-        Func<string?> liveMediaPath)
+        Func<string?> liveMediaPath,
+        Func<bool>? isTranslateReady = null,
+        Func<long>? getTranslateEpoch = null,
+        Func<long, long, ExternalTranslateConfig, bool, bool>? onExternalTranslateFailed = null,
+        Action? onExternalTranslateSucceeded = null)
     {
         _settings = settings;
         _engine = engine;
@@ -48,6 +56,10 @@ internal sealed class PlaylistPrefetch
         _ensureTranslate = ensureTranslate;
         _translateWanted = translateWanted;
         _liveMediaPath = liveMediaPath;
+        _isTranslateReady = isTranslateReady;
+        _getTranslateEpoch = getTranslateEpoch;
+        _onExternalTranslateFailed = onExternalTranslateFailed;
+        _onExternalTranslateSucceeded = onExternalTranslateSucceeded;
     }
 
     public bool IsLiveBusy => _liveBusy;
@@ -319,10 +331,12 @@ internal sealed class PlaylistPrefetch
         PreviewPaths.MarkAsrDone(mediaPath);
 
         var route = MtRoute.Resolve(scene.Language, _settings.TranslateTarget, scene.ContentProfile);
+        var ext = _settings.GetExternalTranslateConfig();
         if (_translateWanted()
             && MtRoute.WantsTranslation(route)
             && _settings.TranslateEnabled
-            && TranslateModels.SupportsRoute(_settings.TranslateModelId, route))
+            && (ext.Enabled
+                || TranslateModels.SupportsRoute(_settings.TranslateModelId, route)))
         {
             try
             {
@@ -345,27 +359,99 @@ internal sealed class PlaylistPrefetch
         PreviewTextSanitize.CleanAsrCues(cues, _settings, scene.ContentProfile);
         if (cues.Count == 0) return;
 
+        var startExt = _settings.GetExternalTranslateConfig();
+        var startTarget = TranslateTargets.Normalize(route.Target);
+        bool HasConfigDrifted() =>
+            !_settings.TranslateEnabled
+            || !string.Equals(
+                TranslateTargets.Normalize(_settings.TranslateTarget),
+                startTarget,
+                StringComparison.OrdinalIgnoreCase)
+            || ExternalTranslateConfig.HasEffectiveChange(startExt, _settings.GetExternalTranslateConfig());
+
         await _ensureTranslate(ct).ConfigureAwait(false);
-        using var translate = TranslateClient.ForUrl(_settings.TranslateUrl);
+        if (_isTranslateReady is not null && !_isTranslateReady())
+        {
+            _log("列表预生成翻译跳过：翻译服务未就绪或已熔断");
+            return;
+        }
+
         const int batch = 8;
         var work = cues.Where(c => !PreviewTextSanitize.IsPlaceholderText(c.Text)).ToList();
         for (var i = 0; i < work.Count; i += batch)
         {
             ct.ThrowIfCancellationRequested();
+            if (HasConfigDrifted())
+            {
+                _log("列表预生成翻译已中断：翻译设置已变更");
+                return;
+            }
+
+            if (_isTranslateReady is not null && !_isTranslateReady())
+            {
+                _log("列表预生成翻译已中断：翻译服务未就绪或已熔断");
+                return;
+            }
+
+            var curExt = _settings.GetExternalTranslateConfig();
+            var curExtVersion = _settings.ExternalTranslateVersion;
+            var batchEpoch = _getTranslateEpoch?.Invoke() ?? 0;
+            if (curExt.Enabled && !TranslateClient.IsExternalApiConfigured(curExt))
+            {
+                _log("列表预生成翻译已中断：外部翻译 API 未配置完整");
+                return;
+            }
+
             var slice = work.Skip(i).Take(batch).ToList();
             if (slice.Count == 0) continue;
-            var raw = await translate.TranslateBatchAsync(
-                slice.Select(c => c.Text).ToList(), ct, route, scene.ContentProfile, _settings.TranslateModelId)
-                .ConfigureAwait(false);
+            using var translate = curExt.Enabled
+                ? TranslateClient.ForConfig(curExt)
+                : TranslateClient.ForUrl(_settings.TranslateUrl);
+            string raw;
+            try
+            {
+                raw = await translate.TranslateBatchAsync(
+                    slice.Select(c => c.Text).ToList(), ct, route, scene.ContentProfile, _settings.TranslateModelId)
+                    .ConfigureAwait(false);
+            }
+            catch (ExternalTranslateException ex) when (curExt.Enabled)
+            {
+                _onExternalTranslateFailed?.Invoke(batchEpoch, curExtVersion, curExt, ex.IsFatal);
+                _log($"列表预生成外部翻译失败：{ex.Message}");
+                return;
+            }
+
             var map = TranslateClient.ParseNumbered(raw, slice.Count);
+            if (curExt.Enabled)
+            {
+                if (map.Count == 0)
+                {
+                    _onExternalTranslateFailed?.Invoke(batchEpoch, curExtVersion, curExt, false);
+                    continue;
+                }
+
+                var nowExt = _settings.GetExternalTranslateConfig();
+                if (nowExt.Enabled
+                    && _settings.ExternalTranslateVersion == curExtVersion
+                    && !ExternalTranslateConfig.HasEffectiveChange(curExt, nowExt))
+                {
+                    _onExternalTranslateSucceeded?.Invoke();
+                }
+            }
             for (var j = 0; j < slice.Count; j++)
             {
                 if (!map.TryGetValue(j + 1, out var zh) || string.IsNullOrWhiteSpace(zh)) continue;
                 zh = PreviewTextSanitize.SanitizeMt(zh, slice[j].Text, _settings, scene.ContentProfile);
                 if (!PreviewTextSanitize.IsPlaceholderText(zh)
-                    && !PreviewTextSanitize.LooksLikeWrongTargetScript(zh, _settings.TranslateTarget))
+                    && !PreviewTextSanitize.LooksLikeWrongTargetScript(zh, startTarget))
                     slice[j].Zh = zh;
             }
+        }
+
+        if (HasConfigDrifted())
+        {
+            _log("列表预生成翻译已放弃写盘：翻译设置已变更");
+            return;
         }
 
         PreviewTextSanitize.UnstickCrossCue(cues, _settings);
@@ -375,10 +461,10 @@ internal sealed class PlaylistPrefetch
                 c.Zh = null;
         }
 
-        SubtitleFile.WriteDisplaySrt(PreviewPaths.TranslatedPreviewSrt(mediaPath, _settings.TranslateTarget), cues, SubtitleDisplayMode.Zh);
+        SubtitleFile.WriteDisplaySrt(PreviewPaths.TranslatedPreviewSrt(mediaPath, startTarget), cues, SubtitleDisplayMode.Zh);
         SubtitleFile.WriteDisplaySrt(PreviewPaths.DualSrt(mediaPath), cues, SubtitleDisplayMode.Dual);
         SubtitleFile.WriteDisplaySrt(PreviewPaths.DisplaySrt(mediaPath), cues, SubtitleDisplayMode.Zh);
-        SaveTranslationCache(mediaPath, _settings.TranslateTarget, cues);
+        SaveTranslationCache(mediaPath, startTarget, cues);
     }
 
     public static void SaveTranslationCache(string mediaPath, string? translateTarget, IReadOnlyList<Cue> cues)

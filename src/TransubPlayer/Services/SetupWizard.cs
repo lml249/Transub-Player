@@ -32,15 +32,21 @@ internal static class SetupWizard
         => IsCoreReady(settings) && (!settings.TranslateEnabled || IsTranslationReady(settings));
 
     public static bool IsTranslationReady(AppSettings settings)
-        => ManagedLlmInstaller.HasLlamaRuntime(settings)
-           && ManagedLlmInstaller.HasPreferredGguf(settings);
+    {
+        if (settings.ExternalTranslateApiEnabled)
+            return TranslateClient.IsExternalApiConfigured(settings);
+        return ManagedLlmInstaller.HasLlamaRuntime(settings)
+               && ManagedLlmInstaller.HasPreferredGguf(settings);
+    }
 
     public static bool NeedsInstall(AppSettings settings)
     {
         var detect = Detect(settings);
         if (!detect.HasMpv || !detect.HasAsrModel)
             return true;
-        if (settings.TranslateEnabled && (!detect.HasLlamaRuntime || !detect.HasGguf))
+        if (settings.TranslateEnabled
+            && !settings.ExternalTranslateApiEnabled
+            && (!detect.HasLlamaRuntime || !detect.HasGguf))
             return true;
         return false;
     }
@@ -82,7 +88,7 @@ internal static class SetupWizard
             await EnsureAsrModelAsync(settings, status, log, ct).ConfigureAwait(false);
         }
 
-        if (settings.TranslateEnabled)
+        if (settings.TranslateEnabled && !settings.ExternalTranslateApiEnabled)
         {
             detect = Detect(settings);
             if (!detect.HasLlamaRuntime || !detect.HasGguf)

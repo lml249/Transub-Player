@@ -1,9 +1,30 @@
+using System.Diagnostics;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace TransubPlayer.Services;
+
+internal sealed record ExternalApiTestResult(
+    bool Success,
+    string Message,
+    long ElapsedMs,
+    string? Preview = null);
+
+internal sealed class ExternalTranslateException : InvalidOperationException
+{
+    public int? StatusCode { get; }
+    public bool IsFatal { get; }
+
+    public ExternalTranslateException(string message, int? statusCode = null, bool isFatal = false)
+        : base(message)
+    {
+        StatusCode = statusCode;
+        IsFatal = isFatal;
+    }
+}
 
 internal sealed class TranslateClient : IDisposable
 {
@@ -19,19 +40,93 @@ internal sealed class TranslateClient : IDisposable
         @"</?think>",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    /// <summary>Long-lived client shared across MT batches (HttpClient is designed for reuse).</summary>
+    private static readonly Regex VersionSegment = new(
+        @"(?:^|/)v\d+(?:/|$)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly HashSet<string> ReservedHeaders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Host",
+        "Transfer-Encoding",
+        "Connection",
+        "Upgrade",
+        "Proxy-Connection",
+        "Keep-Alive",
+        "TE",
+        "Trailer",
+        "Expires",
+        "Last-Modified",
+        "Allow",
+    };
+
+    /// <summary>Long-lived client shared across local llama-server batches.</summary>
     private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromSeconds(90) };
+
+    /// <summary>
+    /// Dedicated client for external APIs with auto-redirect disabled so custom auth headers
+    /// (e.g. api-key) can never be forwarded to a third-party redirect target.
+    /// </summary>
+    private static readonly HttpClient SharedExternalHttp = new(
+        new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        })
+    {
+        Timeout = TimeSpan.FromSeconds(90),
+    };
 
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
+    private readonly bool _isExternal;
+    private readonly string _chatCompletionsUrl;
+    private readonly string _modelsUrl;
+    private readonly string _modelName;
+    private readonly string _apiKey;
+    private readonly IReadOnlyList<KeyValuePair<string, string>> _customHeaders;
     public string BaseUrl { get; }
+    public bool IsExternal => _isExternal;
 
     public TranslateClient(string baseUrl, HttpClient? http = null)
+        : this(baseUrl, modelName: "hymt", apiKey: null, isExternal: false, customHeaders: null, http: http)
     {
-        BaseUrl = baseUrl.TrimEnd('/');
+    }
+
+    public TranslateClient(
+        string baseUrl,
+        string? modelName,
+        string? apiKey,
+        bool isExternal,
+        string? customHeaders = null,
+        HttpClient? http = null)
+    {
+        _isExternal = isExternal;
+        _apiKey = isExternal ? (apiKey ?? "").Trim() : "";
+        _customHeaders = isExternal ? ParseCustomHeaders(customHeaders) : [];
+
+        if (isExternal)
+        {
+            if (!TryBuildEndpoints(baseUrl, out var chatUrl, out var modelsUrl))
+                throw new InvalidOperationException("外部翻译 API 地址无效，请检查 Base URL 配置");
+            _chatCompletionsUrl = chatUrl;
+            _modelsUrl = modelsUrl;
+            _modelName = (modelName ?? "").Trim();
+            BaseUrl = (baseUrl ?? "").Trim().TrimEnd('/');
+        }
+        else
+        {
+            var normalized = string.IsNullOrWhiteSpace(baseUrl)
+                ? LlamaServerProcess.DefaultBaseUrl
+                : baseUrl.Trim().TrimEnd('/');
+            BaseUrl = normalized;
+            _chatCompletionsUrl = $"{normalized}/v1/chat/completions";
+            _modelsUrl = $"{normalized}/v1/models";
+            _modelName = "hymt";
+        }
+
         if (http is null)
         {
-            _http = SharedHttp;
+            _http = isExternal ? SharedExternalHttp : SharedHttp;
             _ownsHttp = false;
         }
         else
@@ -44,14 +139,206 @@ internal sealed class TranslateClient : IDisposable
     /// <summary>Preferred factory — reuses the shared handler; Dispose is a no-op for the HTTP layer.</summary>
     public static TranslateClient ForUrl(string baseUrl) => new(baseUrl);
 
+    /// <summary>Build a client from an atomic external API config snapshot.</summary>
+    public static TranslateClient ForConfig(ExternalTranslateConfig config)
+        => new(
+            config.BaseUrl,
+            config.Model,
+            config.ApiKey,
+            isExternal: true,
+            customHeaders: config.Headers);
+
+    /// <summary>Build a client for either the external OpenAI-compatible API or local llama-server.</summary>
+    public static TranslateClient ForSettings(AppSettings settings)
+    {
+        var ext = settings.GetExternalTranslateConfig();
+        if (ext.Enabled)
+            return ForConfig(ext);
+
+        var url = string.IsNullOrWhiteSpace(settings.TranslateUrl)
+            ? LlamaServerProcess.DefaultBaseUrl
+            : settings.TranslateUrl;
+        return ForUrl(url);
+    }
+
+    public static bool IsExternalApiConfigured(ExternalTranslateConfig? config)
+        => config is not null
+           && config.Enabled
+           && !string.IsNullOrWhiteSpace(config.Model)
+           && TryBuildEndpoints(config.BaseUrl, out _, out _);
+
+    public static bool IsExternalApiConfigured(AppSettings? settings)
+        => settings is not null && IsExternalApiConfigured(settings.GetExternalTranslateConfig());
+
+    public static IReadOnlyList<KeyValuePair<string, string>> ParseCustomHeaders(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return [];
+
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var trimmed = raw.Trim();
+
+        if (trimmed.StartsWith('{') && trimmed.EndsWith('}'))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(trimmed);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var prop in doc.RootElement.EnumerateObject())
+                    {
+                        var val = prop.Value.ValueKind switch
+                        {
+                            JsonValueKind.String => prop.Value.GetString(),
+                            JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False => prop.Value.GetRawText(),
+                            _ => null,
+                        };
+                        if (TryNormalizeHeader(prop.Name, val, out var cleanName, out var cleanValue))
+                            result[cleanName] = cleanValue;
+                    }
+
+                    return result.ToList();
+                }
+            }
+            catch (JsonException)
+            {
+                // Fall back to line-by-line Header: Value parsing.
+            }
+        }
+
+        var lines = raw.Replace("\r\n", "\n").Split('\n');
+        foreach (var rawLine in lines)
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0 || line.StartsWith('#'))
+                continue;
+            var sep = line.IndexOf(':');
+            if (sep <= 0)
+                continue;
+            var name = line[..sep];
+            var value = line[(sep + 1)..];
+            if (TryNormalizeHeader(name, value, out var cleanName, out var cleanValue))
+                result[cleanName] = cleanValue;
+        }
+
+        return result.ToList();
+    }
+
+    private static bool TryNormalizeHeader(
+        string? rawName,
+        string? rawValue,
+        out string name,
+        out string value)
+    {
+        name = "";
+        value = "";
+        if (string.IsNullOrWhiteSpace(rawName) || rawValue is null)
+            return false;
+        if (rawName.IndexOfAny(['\r', '\n', '\0']) >= 0 || rawValue.IndexOfAny(['\r', '\n', '\0']) >= 0)
+            return false;
+
+        var cleanName = rawName.Trim();
+        var cleanValue = rawValue.Trim();
+        if (cleanName.Length == 0
+            || cleanName.StartsWith("Content-", StringComparison.OrdinalIgnoreCase)
+            || ReservedHeaders.Contains(cleanName))
+        {
+            return false;
+        }
+
+        foreach (var ch in cleanName)
+        {
+            if (char.IsWhiteSpace(ch) || char.IsControl(ch) || ch == ':')
+                return false;
+        }
+
+        name = cleanName;
+        value = cleanValue;
+        return true;
+    }
+
+    public static bool TryBuildEndpoints(
+        string? rawBaseUrl,
+        out string chatCompletionsUrl,
+        out string modelsUrl)
+    {
+        chatCompletionsUrl = "";
+        modelsUrl = "";
+        var trimmed = (rawBaseUrl ?? "").Trim();
+        if (trimmed.Length == 0)
+            return false;
+
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+            return false;
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (string.IsNullOrWhiteSpace(uri.Host))
+            return false;
+
+        // Strip embedded userinfo and fragment; preserve query parameters (e.g. Azure ?api-version=...).
+        var authority = new UriBuilder(uri.Scheme, uri.Host, uri.IsDefaultPort ? -1 : uri.Port)
+            .Uri.GetLeftPart(UriPartial.Authority);
+        var path = uri.AbsolutePath.TrimEnd('/');
+        var query = uri.Query ?? "";
+
+        if (path.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+        {
+            chatCompletionsUrl = authority + path + query;
+            var prefix = path[..^"/chat/completions".Length];
+            modelsUrl = authority + prefix + "/models" + query;
+            return true;
+        }
+
+        if (VersionSegment.IsMatch(path))
+        {
+            chatCompletionsUrl = authority + path + "/chat/completions" + query;
+            modelsUrl = authority + path + "/models" + query;
+            return true;
+        }
+
+        chatCompletionsUrl = authority + path + "/v1/chat/completions" + query;
+        modelsUrl = authority + path + "/v1/models" + query;
+        return true;
+    }
+
+    public static string DescribeEndpointForLog(string? rawBaseUrl)
+    {
+        if (TryBuildEndpoints(rawBaseUrl, out var chatUrl, out _)
+            && Uri.TryCreate(chatUrl, UriKind.Absolute, out var chatUri))
+        {
+            // Never log query parameters or userinfo in case a gateway puts keys in the URL.
+            var authority = new UriBuilder(chatUri.Scheme, chatUri.Host, chatUri.IsDefaultPort ? -1 : chatUri.Port)
+                .Uri.GetLeftPart(UriPartial.Authority);
+            return authority + chatUri.AbsolutePath.TrimEnd('/');
+        }
+
+        var trimmed = (rawBaseUrl ?? "").Trim();
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)
+            && (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            && !string.IsNullOrWhiteSpace(uri.Host))
+        {
+            var authority = new UriBuilder(uri.Scheme, uri.Host, uri.IsDefaultPort ? -1 : uri.Port)
+                .Uri.GetLeftPart(UriPartial.Authority);
+            return authority + uri.AbsolutePath.TrimEnd('/');
+        }
+
+        return "(invalid-url)";
+    }
+
     public async Task<bool> IsReadyAsync(CancellationToken ct)
     {
         try
         {
-            using var res = await _http.GetAsync($"{BaseUrl}/v1/models", ct).ConfigureAwait(false);
+            using var req = CreateRequest(HttpMethod.Get, _modelsUrl);
+            using var res = await _http.SendAsync(req, ct).ConfigureAwait(false);
             if (res.IsSuccessStatusCode) return true;
         }
-        catch { /* try health */ }
+        catch { /* try health for local llama-server */ }
+
+        if (_isExternal)
+            return false;
 
         try
         {
@@ -61,6 +348,64 @@ internal sealed class TranslateClient : IDisposable
         catch
         {
             return false;
+        }
+    }
+
+    public async Task<ExternalApiTestResult> TestConnectionAsync(CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        if (!_isExternal)
+            return new ExternalApiTestResult(false, "未启用外部翻译 API", sw.ElapsedMilliseconds);
+        if (string.IsNullOrWhiteSpace(_modelName))
+            return new ExternalApiTestResult(false, "模型名称不能为空", sw.ElapsedMilliseconds);
+
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+            var route = MtRoute.Resolve(SourceLanguages.Ja, TranslateTargets.Zh);
+            var raw = await SendChatCompletionsAsync(
+                ["こんにちは"],
+                route,
+                contentProfile: null,
+                translateModelId: null,
+                maxTokens: 64,
+                timeoutCts.Token).ConfigureAwait(false);
+            var map = ParseNumbered(raw, 1);
+            var preview = map.TryGetValue(1, out var line) && !string.IsNullOrWhiteSpace(line)
+                ? line
+                : StripReasoning(raw);
+            if (string.IsNullOrWhiteSpace(preview))
+                return new ExternalApiTestResult(false, "接口返回空内容", sw.ElapsedMilliseconds);
+
+            preview = preview.Replace('\r', ' ').Replace('\n', ' ').Trim();
+            if (preview.Length > 80)
+                preview = preview[..80] + "…";
+            return new ExternalApiTestResult(true, "", sw.ElapsedMilliseconds, preview);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            return new ExternalApiTestResult(false, "请求超时", sw.ElapsedMilliseconds);
+        }
+        catch (ExternalTranslateException ex)
+        {
+            return new ExternalApiTestResult(false, ex.Message, sw.ElapsedMilliseconds);
+        }
+        catch (HttpRequestException)
+        {
+            return new ExternalApiTestResult(false, "网络连接失败，请检查 Base URL 或网络设置", sw.ElapsedMilliseconds);
+        }
+        catch (JsonException)
+        {
+            return new ExternalApiTestResult(false, "接口返回内容不是有效的 OpenAI JSON 响应", sw.ElapsedMilliseconds);
+        }
+        catch (Exception)
+        {
+            return new ExternalApiTestResult(false, "连接测试失败，请检查外部 API 配置", sw.ElapsedMilliseconds);
         }
     }
 
@@ -75,21 +420,41 @@ internal sealed class TranslateClient : IDisposable
         if (route.IsOff)
             route = MtRoute.Resolve(SourceLanguages.Ja, TranslateTargets.Zh, contentProfile);
         var profile = contentProfile ?? route.ContentProfile;
+        var maxTokens = Math.Clamp(lines.Count * 96, 256, 2048);
+        return await SendChatCompletionsAsync(lines, route, profile, translateModelId, maxTokens, ct)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<string> SendChatCompletionsAsync(
+        IReadOnlyList<string> lines,
+        MtRoute route,
+        string? contentProfile,
+        string? translateModelId,
+        int maxTokens,
+        CancellationToken ct)
+    {
+        if (_isExternal && string.IsNullOrWhiteSpace(_modelName))
+            throw new InvalidOperationException("外部翻译 API 模型名称为空");
+
         var numbered = string.Join("\n", lines.Select((t, i) => $"{i + 1}|{t}"));
+        var systemPrompt = _isExternal
+            ? ExternalApiPrompt(route, contentProfile)
+            : SystemPrompt(route, contentProfile, translateModelId);
+
         // Align with Transub hymt-translate-core subtitle knobs (not raw Hy-MT defaults).
-        // Alias stays "hymt" so llama-server -a hymt keeps working for any GGUF.
+        // Local mode keeps alias "hymt" so llama-server -a hymt keeps working for any GGUF.
         var body = new
         {
-            model = "hymt",
+            model = _isExternal ? _modelName : "hymt",
             temperature = 0.3,
             top_p = 0.6,
-            max_tokens = Math.Clamp(lines.Count * 96, 256, 2048),
+            max_tokens = maxTokens,
             messages = new object[]
             {
                 new
                 {
                     role = "system",
-                    content = SystemPrompt(route, profile, translateModelId),
+                    content = systemPrompt,
                 },
                 new
                 {
@@ -99,14 +464,141 @@ internal sealed class TranslateClient : IDisposable
             },
         };
 
-        using var res = await _http.PostAsJsonAsync($"{BaseUrl}/v1/chat/completions", body, ct).ConfigureAwait(false);
-        var json = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        if (!res.IsSuccessStatusCode)
-            throw new InvalidOperationException($"翻译模型 HTTP {(int)res.StatusCode}: {json[..Math.Min(240, json.Length)]}");
+        using var req = CreateRequest(HttpMethod.Post, _chatCompletionsUrl);
+        req.Content = JsonContent.Create(body);
+        HttpResponseMessage res;
+        try
+        {
+            res = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_isExternal && !ct.IsCancellationRequested)
+        {
+            throw new ExternalTranslateException("外部翻译 API 请求超时，请检查网络或服务响应速度", statusCode: null, isFatal: false);
+        }
+        catch (HttpRequestException) when (_isExternal)
+        {
+            throw new ExternalTranslateException("外部翻译 API 网络请求失败，请检查地址与网络连接");
+        }
 
+        using (res)
+        {
+            if (!res.IsSuccessStatusCode)
+            {
+                var statusCode = (int)res.StatusCode;
+                if (_isExternal)
+                {
+                    var (message, isFatal) = FormatExternalHttpError(statusCode);
+                    throw new ExternalTranslateException(message, statusCode, isFatal);
+                }
+
+                var errBody = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                throw new InvalidOperationException($"翻译模型 HTTP {statusCode}: {errBody[..Math.Min(240, errBody.Length)]}");
+            }
+
+            string json;
+            try
+            {
+                json = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (_isExternal && !ct.IsCancellationRequested)
+            {
+                throw new ExternalTranslateException("外部翻译 API 请求超时，请检查网络或服务响应速度", statusCode: null, isFatal: false);
+            }
+            try
+            {
+                var content = ExtractChoiceText(json);
+                return StripReasoning(content);
+            }
+            catch (JsonException) when (_isExternal)
+            {
+                throw new ExternalTranslateException("外部翻译 API 返回非预期 JSON 格式");
+            }
+            catch (InvalidOperationException ex) when (_isExternal && ex is not ExternalTranslateException)
+            {
+                throw new ExternalTranslateException(ex.Message);
+            }
+        }
+    }
+
+    private static (string Message, bool IsFatal) FormatExternalHttpError(int statusCode)
+        => statusCode switch
+        {
+            >= 300 and <= 399 => ($"外部翻译 API 返回 HTTP {statusCode}（接口发生重定向，请检查最终 API 地址）", true),
+            401 or 403 => ($"外部翻译 API 鉴权失败（HTTP {statusCode}），请检查 API Key 或自定义请求头", true),
+            404 => ("外部翻译 API 接口地址或模型不存在（HTTP 404）", true),
+            400 => ("外部翻译 API 请求参数无效（HTTP 400），请检查模型名称或接口地址", true),
+            429 => ("外部翻译 API 触发限流或配额不足（HTTP 429）", false),
+            >= 500 and <= 599 => ($"外部翻译 API 上游服务异常（HTTP {statusCode}）", false),
+            _ => ($"外部翻译 API 返回 HTTP {statusCode}", false),
+        };
+
+    private HttpRequestMessage CreateRequest(HttpMethod method, string url)
+    {
+        var req = new HttpRequestMessage(method, url);
+        if (!_isExternal)
+            return req;
+
+        var hasCustomAuth = false;
+        foreach (var kv in _customHeaders)
+        {
+            if (string.Equals(kv.Key, "Authorization", StringComparison.OrdinalIgnoreCase))
+                hasCustomAuth = true;
+            try
+            {
+                req.Headers.Remove(kv.Key);
+            }
+            catch (InvalidOperationException)
+            {
+                continue;
+            }
+
+            req.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
+        }
+
+        if (!hasCustomAuth && !string.IsNullOrWhiteSpace(_apiKey))
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+        return req;
+    }
+
+    private static string ExtractChoiceText(string json)
+    {
         using var doc = JsonDocument.Parse(json);
-        var content = doc.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString() ?? "";
-        return StripReasoning(content);
+        if (!doc.RootElement.TryGetProperty("choices", out var choices)
+            || choices.ValueKind != JsonValueKind.Array
+            || choices.GetArrayLength() == 0)
+        {
+            throw new InvalidOperationException("翻译接口返回缺少 choices 字段");
+        }
+
+        var first = choices[0];
+        if (!first.TryGetProperty("message", out var message)
+            || !message.TryGetProperty("content", out var contentEl))
+        {
+            throw new InvalidOperationException("翻译接口返回缺少 message.content 字段");
+        }
+
+        if (contentEl.ValueKind == JsonValueKind.String)
+            return contentEl.GetString() ?? "";
+
+        if (contentEl.ValueKind == JsonValueKind.Array)
+        {
+            var parts = new List<string>();
+            foreach (var item in contentEl.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Object
+                    && item.TryGetProperty("text", out var textEl)
+                    && textEl.ValueKind == JsonValueKind.String)
+                {
+                    var text = textEl.GetString();
+                    if (!string.IsNullOrEmpty(text))
+                        parts.Add(text);
+                }
+            }
+
+            return string.Join("", parts);
+        }
+
+        return "";
     }
 
     public static Dictionary<int, string> ParseNumbered(string raw, int expected)
@@ -160,6 +652,48 @@ internal sealed class TranslateClient : IDisposable
         if (TranslateModels.IsMurasaki(translateModelId))
             return MurasakiPrompt(route, contentProfile);
         return TranslateGemmaPrompt(route, contentProfile);
+    }
+
+    /// <summary>
+    /// Concise subtitle translation prompt tailored for general-purpose OpenAI-compatible LLMs.
+    /// </summary>
+    private static string ExternalApiPrompt(MtRoute route, string? contentProfile)
+    {
+        var src = SourceLanguages.Normalize(route.Source);
+        var tgt = TranslateTargets.Normalize(route.Target);
+        var tgtName = TranslateTargets.EnglishLabel(tgt);
+        var srcDesc = src switch
+        {
+            SourceLanguages.Ja => "Japanese",
+            SourceLanguages.Ko => "Korean",
+            SourceLanguages.En => "English",
+            SourceLanguages.Es => "Spanish",
+            SourceLanguages.Zh => "Chinese",
+            _ => "the source language",
+        };
+        var soft = ReleaseFeatures.TranslatePrompt.SoftSuffix(contentProfile, murasaki: false);
+        var scriptRule = tgt switch
+        {
+            TranslateTargets.Ko =>
+                " Target language is Korean (Hangul only; never Chinese or Japanese characters).",
+            TranslateTargets.Es =>
+                " Target language is Spanish (Latin script only).",
+            TranslateTargets.Zh =>
+                " Target language is Simplified Chinese (简体中文). Use simplified characters only.",
+            TranslateTargets.ZhHant =>
+                " Target language is Traditional Chinese (繁體中文). Use traditional characters only.",
+            _ => $" Target language is {tgtName}.",
+        };
+        var toneRule = src == SourceLanguages.Ja && tgt is TranslateTargets.Zh or TranslateTargets.ZhHant
+            ? " Make the Chinese dialogue natural, concise, and idiomatic for video subtitles."
+            : " Translate each subtitle line accurately, concisely, and naturally.";
+        return $"You are a professional subtitle translator from {srcDesc} to {tgtName}." +
+               scriptRule +
+               toneRule +
+               soft +
+               " Output ONLY the translated lines in strict format `index|translation`, one per line." +
+               " Keep line indices identical, do not merge or omit lines, do not invent names," +
+               " and never output reasoning, <think> tags, markdown, or explanations.";
     }
 
     /// <summary>

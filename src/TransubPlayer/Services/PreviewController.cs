@@ -15,6 +15,14 @@ internal sealed class PreviewController : IDisposable
     private readonly AsrPipeline _engine;
     private LlamaServerProcess? _llama;
     private readonly SemaphoreSlim _translateGate = new(1, 1);
+    private readonly object _externalTripGate = new();
+    private long _translateEpoch;
+    private ExternalTranslateConfig? _trippedExternalConfig;
+    private long _trippedExternalVersion;
+    private ExternalTranslateConfig? _externalFailStreakConfig;
+    private long _externalFailStreakVersion;
+    private int _externalFailStreak;
+    private const int ExternalFailTripThreshold = 3;
     private bool? _translateReady;
     private bool _translateRunningOnCpu;
     private SubtitleDisplayMode _displayMode;
@@ -259,7 +267,7 @@ internal sealed class PreviewController : IDisposable
                 modelsRoot,
                 packs,
                 wantsMt,
-                translateReady: !wantsMt || (llamaOk && ggufOk),
+                translateReady: !wantsMt || _settings.ExternalTranslateApiEnabled || (llamaOk && ggufOk),
                 llamaRuntimePresent: llamaOk,
                 preferredGgufPresent: ggufOk,
                 translateModelId: _settings.TranslateModelId,
@@ -345,7 +353,11 @@ internal sealed class PreviewController : IDisposable
             () => _mpv.ReloadSubtitle(),
             () => BuildStatusLine(),
             OnZhFrontierProgress,
-            OnZhTranslationFailed);
+            OnZhTranslationFailed,
+            () => Volatile.Read(ref _translateEpoch),
+            OnLocalTranslateFailed,
+            OnExternalTranslateFailed,
+            OnExternalTranslateSucceeded);
         _mpv.Log += log;
         _mpv.TimeChanged += t =>
         {
@@ -398,7 +410,11 @@ internal sealed class PreviewController : IDisposable
             path => SceneProfiles.Resolve(settings.SourceLanguage, path, out _),
             ct => EnsureTranslateAsync(ct, preferCpu: true),
             () => _settings.TranslateEnabled,
-            () => MediaPath);
+            () => MediaPath,
+            isTranslateReady: () => _translateReady == true,
+            getTranslateEpoch: () => Volatile.Read(ref _translateEpoch),
+            onExternalTranslateFailed: OnExternalTranslateFailed,
+            onExternalTranslateSucceeded: OnExternalTranslateSucceeded);
         _prefetch.Changed += state => PrefetchChanged?.Invoke(state);
         _finishedSub.Changed += () => StateChanged?.Invoke();
     }
@@ -653,6 +669,7 @@ internal sealed class PreviewController : IDisposable
             _playbackEnded = false;
             _translateReady = null;
             _translateRunningOnCpu = false;
+            ClearExternalTranslateCircuit();
             _previewRetryAvailable = false;
             _manualPreviewNeeded = false;
             _mtDisabledForSession = false;
@@ -2530,6 +2547,11 @@ internal sealed class PreviewController : IDisposable
         string prevTranslateTarget,
         string? prevAsrModel = null,
         string? prevTranslateModelId = null,
+        bool? prevExternalApiEnabled = null,
+        string? prevExternalApiBaseUrl = null,
+        string? prevExternalApiKey = null,
+        string? prevExternalApiModel = null,
+        string? prevExternalApiHeaders = null,
         CancellationToken ct = default)
     {
         var osdParts = new List<string>();
@@ -2569,8 +2591,29 @@ internal sealed class PreviewController : IDisposable
             (_settings.TranslateUrl ?? "").Trim().TrimEnd('/'),
             StringComparison.OrdinalIgnoreCase);
 
-        if (prevTranslateEnabled != _settings.TranslateEnabled || translateUrlChanged || advancedLlmPathChanged)
+        var curExt = _settings.GetExternalTranslateConfig();
+        var prevExt = new ExternalTranslateConfig(
+            prevExternalApiEnabled ?? curExt.Enabled,
+            prevExternalApiBaseUrl ?? curExt.BaseUrl,
+            prevExternalApiKey ?? curExt.ApiKey,
+            prevExternalApiModel ?? curExt.Model,
+            prevExternalApiHeaders ?? curExt.Headers);
+        var externalApiChanged = ExternalTranslateConfig.HasEffectiveChange(prevExt, curExt);
+
+        if (externalApiChanged)
+        {
+            PresetReadiness.InvalidateDiskProbe();
+            ResetTranslateStack();
+            PacksChanged?.Invoke();
+        }
+
+        if (prevTranslateEnabled != _settings.TranslateEnabled
+            || translateUrlChanged
+            || advancedLlmPathChanged
+            || externalApiChanged)
+        {
             await ApplyTranslateEnabledAsync(ct).ConfigureAwait(false);
+        }
 
         var targetChanged = !string.Equals(
             TranslateTargets.Normalize(prevTranslateTarget),
@@ -2588,6 +2631,7 @@ internal sealed class PreviewController : IDisposable
             await ApplyAsrModelChangeAsync(ct).ConfigureAwait(false);
 
         var translateModelChanged = prevTranslateModelId is not null
+            && !_settings.ExternalTranslateApiEnabled
             && !string.Equals(
                 TranslateModels.Normalize(prevTranslateModelId),
                 TranslateModels.Normalize(_settings.TranslateModelId),
@@ -2784,6 +2828,7 @@ internal sealed class PreviewController : IDisposable
         {
             _translateReady = null;
             _translateRunningOnCpu = false;
+            ClearExternalTranslateCircuit();
             try { _llama?.Dispose(); } catch { /* ignore */ }
             _llama = null;
         }
@@ -2974,12 +3019,20 @@ internal sealed class PreviewController : IDisposable
     }
 
     /// <summary>MT / translate failure: keep playing, switch layout to source so the user is not stuck on empty translation.</summary>
-    private void FallbackDisplayToSource(string statusLine)
+    private void FallbackDisplayToSource(string statusLine, long? expectedEpoch = null)
     {
         if (_fellBackToSourceThisMedia) return;
         if (!ShowPreviewChrome) return;
         if (_displayMode is not (SubtitleDisplayMode.Zh or SubtitleDisplayMode.Dual))
             return;
+        if (expectedEpoch.HasValue)
+        {
+            lock (_externalTripGate)
+            {
+                if (expectedEpoch.Value != Volatile.Read(ref _translateEpoch) || _translateReady != false)
+                    return;
+            }
+        }
 
         _fellBackToSourceThisMedia = true;
         if (SubtitleDisplayModeUtil.IsContentMode(_displayMode))
@@ -3308,10 +3361,12 @@ internal sealed class PreviewController : IDisposable
         MtRoute.WantsTranslation(ActiveMtRoute)
         && _settings.TranslateEnabled
         && !_mtDisabledForSession
-        && TranslateModels.SupportsRoute(_settings.TranslateModelId, ActiveMtRoute);
+        && (_settings.ExternalTranslateApiEnabled
+            || TranslateModels.SupportsRoute(_settings.TranslateModelId, ActiveMtRoute));
 
     private bool MtRouteUnsupportedByModel =>
         _settings.TranslateEnabled
+        && !_settings.ExternalTranslateApiEnabled
         && MtRoute.WantsTranslation(ActiveMtRoute)
         && !TranslateModels.SupportsRoute(_settings.TranslateModelId, ActiveMtRoute);
 
@@ -3725,11 +3780,20 @@ internal sealed class PreviewController : IDisposable
         return Loc.Format("Main.Bootstrap.SourceProgress", MediaTimeFormat.Format(SubFrontier));
     }
 
-    private void OnZhTranslationFailed()
+    private void OnZhTranslationFailed(long? expectedEpoch)
     {
+        if (expectedEpoch.HasValue)
+        {
+            lock (_externalTripGate)
+            {
+                if (expectedEpoch.Value != Volatile.Read(ref _translateEpoch) || _translateReady != false)
+                    return;
+            }
+        }
+
         if (_waitingForFirstZh)
             _ = FinishWaitForFirstZhOnUiAsync(play: true, Loc.Get("Main.Osd.FallbackSourcePlay"));
-        FallbackDisplayToSource(Loc.Get("Main.Status.FallbackSource.Mt"));
+        FallbackDisplayToSource(Loc.Get("Main.Status.FallbackSource.Mt"), expectedEpoch);
     }
 
     private void ResetSubtitleWaits()
@@ -4111,6 +4175,7 @@ internal sealed class PreviewController : IDisposable
         var ggufOk = ManagedLlmInstaller.HasPreferredGguf(_settings);
         // If llama is already healthy on configured URL, treat MT runtime as ready.
         var translateProbeReady = _translateReady == true
+            || _settings.ExternalTranslateApiEnabled
             || (wantsMt && llamaOk && ggufOk);
 
         return PresetReadiness.Analyze(
@@ -4126,7 +4191,7 @@ internal sealed class PreviewController : IDisposable
     }
 
     private string GapSkipKey()
-        => $"{ModelPicker.Normalize(_settings.AsrModel)}|{ActiveScene.Language}|{_settings.TranslateTarget}|{_settings.TranslateEnabled}|{TranslateModels.Normalize(_settings.TranslateModelId)}";
+        => $"{ModelPicker.Normalize(_settings.AsrModel)}|{ActiveScene.Language}|{_settings.TranslateTarget}|{_settings.TranslateEnabled}|{_settings.ExternalTranslateApiEnabled}|{TranslateModels.Normalize(_settings.TranslateModelId)}";
 
     private IReadOnlyList<string> PreferredGgufs
         => TranslateModels.PreferredFilenamesFor(_settings.TranslateModelId);
@@ -4154,6 +4219,7 @@ internal sealed class PreviewController : IDisposable
     /// <summary>Stop GPU-resident llama so Whisper Vulkan can own the device exclusively.</summary>
     private async Task DemoteTranslateGpuForAsrAsync(CancellationToken ct)
     {
+        if (_settings.ExternalTranslateApiEnabled) return;
         if (_disposed != 0 || _llama is null) return;
         // OpenMedia clears _translateReady without Stop — demote by process state, not readiness flag.
         if (_translateRunningOnCpu) return;
@@ -4232,6 +4298,54 @@ internal sealed class PreviewController : IDisposable
         try
         {
             if (_disposed != 0) return;
+
+            var ext = _settings.GetExternalTranslateConfig();
+            var extVersion = _settings.ExternalTranslateVersion;
+            if (ext.Enabled)
+            {
+                if (_llama is not null)
+                {
+                    try { _llama.Stop(); } catch { /* ignore */ }
+                }
+
+                if (IsExternalConfigTripped(ext, extVersion))
+                {
+                    lock (_externalTripGate)
+                        _translateReady = false;
+                    _translateRunningOnCpu = false;
+                    return;
+                }
+
+                if (!TranslateClient.IsExternalApiConfigured(ext))
+                {
+                    lock (_externalTripGate)
+                        _translateReady = false;
+                    _translateRunningOnCpu = false;
+                    PublishStatus(
+                        Loc.Get("Settings.ExternalApi.NotConfigured"),
+                        "外部翻译 API 未配置完整（请检查 Base URL 和模型名称）");
+                    FallbackDisplayToSource(Loc.Get("Main.Status.FallbackSource.Mt"));
+                    return;
+                }
+
+                bool wasReady;
+                lock (_externalTripGate)
+                {
+                    wasReady = _translateReady == true;
+                    _translateReady = true;
+                    if (!wasReady)
+                        Interlocked.Increment(ref _translateEpoch);
+                }
+                _translateRunningOnCpu = false;
+                if (!wasReady)
+                {
+                    _log($"外部翻译 API 就绪 · {TranslateClient.DescribeEndpointForLog(ext.BaseUrl)} · {ext.Model.Trim()}");
+                    PublishStatus(BuildStatusLine());
+                }
+
+                return;
+            }
+
             var url = string.IsNullOrWhiteSpace(_settings.TranslateUrl)
                 ? LlamaServerProcess.DefaultBaseUrl
                 : _settings.TranslateUrl.Trim().TrimEnd('/');
@@ -4321,6 +4435,140 @@ internal sealed class PreviewController : IDisposable
         finally
         {
             try { _translateGate.Release(); } catch (ObjectDisposedException) { /* shutdown */ }
+        }
+    }
+
+    private bool OnLocalTranslateFailed(long batchEpoch)
+    {
+        lock (_externalTripGate)
+        {
+            if (batchEpoch != Volatile.Read(ref _translateEpoch)
+                || _settings.GetExternalTranslateConfig().Enabled)
+            {
+                return false;
+            }
+
+            _translateReady = false;
+            return true;
+        }
+    }
+
+    private bool OnExternalTranslateFailed(
+        long batchEpoch,
+        long requestExtVersion,
+        ExternalTranslateConfig cfg,
+        bool isFatal)
+    {
+        bool tripped;
+        bool trippedNow;
+        lock (_externalTripGate)
+        {
+            // Ignore late failures from an already-superseded epoch or external API config.
+            var currentCfg = _settings.GetExternalTranslateConfig();
+            if (batchEpoch != Volatile.Read(ref _translateEpoch)
+                || requestExtVersion != _settings.ExternalTranslateVersion
+                || !currentCfg.Enabled
+                || ExternalTranslateConfig.HasEffectiveChange(cfg, currentCfg))
+            {
+                return false;
+            }
+
+            if (_externalFailStreakConfig is null
+                || _externalFailStreakVersion != requestExtVersion
+                || ExternalTranslateConfig.HasEffectiveChange(_externalFailStreakConfig, cfg))
+            {
+                _externalFailStreak = 0;
+                _externalFailStreakConfig = cfg;
+                _externalFailStreakVersion = requestExtVersion;
+            }
+
+            if (isFatal)
+            {
+                trippedNow = _trippedExternalConfig is null
+                    || _trippedExternalVersion != requestExtVersion
+                    || ExternalTranslateConfig.HasEffectiveChange(_trippedExternalConfig, cfg);
+                _trippedExternalConfig = cfg;
+                _trippedExternalVersion = requestExtVersion;
+                _externalFailStreak = ExternalFailTripThreshold;
+                tripped = true;
+            }
+            else
+            {
+                _externalFailStreak++;
+                if (_externalFailStreak >= ExternalFailTripThreshold)
+                {
+                    trippedNow = _trippedExternalConfig is null
+                        || _trippedExternalVersion != requestExtVersion
+                        || ExternalTranslateConfig.HasEffectiveChange(_trippedExternalConfig, cfg);
+                    _trippedExternalConfig = cfg;
+                    _trippedExternalVersion = requestExtVersion;
+                    tripped = true;
+                }
+                else
+                {
+                    trippedNow = false;
+                    tripped = false;
+                }
+            }
+
+            if (tripped && batchEpoch == Volatile.Read(ref _translateEpoch))
+                _translateReady = false;
+        }
+
+        if (trippedNow)
+        {
+            _log(isFatal
+                ? "外部翻译 API 返回致命错误，已暂停自动重试（请修改外部 API 设置后生效）"
+                : "外部翻译 API 连续失败已达上限，已暂停自动重试（请修改外部 API 设置后生效）");
+        }
+
+        return tripped;
+    }
+
+    private void OnExternalTranslateSucceeded()
+    {
+        lock (_externalTripGate)
+        {
+            _externalFailStreak = 0;
+            _externalFailStreakConfig = null;
+            _externalFailStreakVersion = 0;
+            _trippedExternalConfig = null;
+            _trippedExternalVersion = 0;
+        }
+    }
+
+    private void ClearExternalTranslateCircuit()
+    {
+        lock (_externalTripGate)
+        {
+            Interlocked.Increment(ref _translateEpoch);
+            _externalFailStreak = 0;
+            _externalFailStreakConfig = null;
+            _externalFailStreakVersion = 0;
+            _trippedExternalConfig = null;
+            _trippedExternalVersion = 0;
+        }
+    }
+
+    private bool IsExternalConfigTripped(ExternalTranslateConfig current, long currentVersion)
+    {
+        lock (_externalTripGate)
+        {
+            if (_trippedExternalConfig is null)
+                return false;
+            if (_trippedExternalVersion == currentVersion
+                && !ExternalTranslateConfig.HasEffectiveChange(_trippedExternalConfig, current))
+            {
+                return true;
+            }
+
+            // Config changed since trip — reset automatically.
+            _trippedExternalConfig = null;
+            _trippedExternalVersion = 0;
+            _externalFailStreak = 0;
+            _externalFailStreakConfig = null;
+            _externalFailStreakVersion = 0;
+            return false;
         }
     }
 
@@ -4478,8 +4726,10 @@ internal sealed class PreviewController : IDisposable
             return Loc.Format("Main.Status.Build.TranslateOff", mode);
         if (WantsPreviewMt && _translateReady == false && TranslatedCount == 0)
         {
-            var diskMtOk = ManagedLlmInstaller.HasLlamaRuntime(_settings)
-                           && ManagedLlmInstaller.HasPreferredGguf(_settings);
+            var diskMtOk = _settings.ExternalTranslateApiEnabled
+                ? TranslateClient.IsExternalApiConfigured(_settings)
+                : ManagedLlmInstaller.HasLlamaRuntime(_settings)
+                  && ManagedLlmInstaller.HasPreferredGguf(_settings);
             return diskMtOk
                 ? Loc.Format("Main.Status.Build.MtFailed", mode)
                 : Loc.Format("Main.Status.Build.MtNotReady", mode);
@@ -4533,8 +4783,10 @@ internal sealed class PreviewController : IDisposable
 
         if (_translateReady == false)
         {
-            var diskMtOk = ManagedLlmInstaller.HasLlamaRuntime(_settings)
-                           && ManagedLlmInstaller.HasPreferredGguf(_settings);
+            var diskMtOk = _settings.ExternalTranslateApiEnabled
+                ? TranslateClient.IsExternalApiConfigured(_settings)
+                : ManagedLlmInstaller.HasLlamaRuntime(_settings)
+                  && ManagedLlmInstaller.HasPreferredGguf(_settings);
             if (diskMtOk)
             {
                 return mode == SubtitleDisplayMode.Dual

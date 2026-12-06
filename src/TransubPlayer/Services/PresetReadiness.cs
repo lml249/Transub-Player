@@ -141,6 +141,9 @@ internal static class PresetReadiness
         var key = (settings.ModelsPath ?? "") + "\0"
                   + (settings.AdvancedLlmPath ?? "") + "\0"
                   + settings.TranslateEnabled + "\0"
+                  + settings.ExternalTranslateApiEnabled + "\0"
+                  + (settings.ExternalTranslateApiBaseUrl ?? "") + "\0"
+                  + (settings.ExternalTranslateApiModel ?? "") + "\0"
                   + ModelPicker.Normalize(settings.AsrModel) + "\0"
                   + TranslateModels.Normalize(settings.TranslateModelId);
         if (_diskProbeKey == key
@@ -167,7 +170,9 @@ internal static class PresetReadiness
     public static PresetGapReport AnalyzeDisk(AppSettings settings, bool wantsMt)
     {
         var probe = GetDiskProbe(settings);
-        var translateReady = !wantsMt || (probe.LlamaOk && probe.GgufOk);
+        var translateReady = !wantsMt
+            || settings.ExternalTranslateApiEnabled
+            || (probe.LlamaOk && probe.GgufOk);
         return Analyze(
             settings.AsrModel,
             probe.ModelsRoot,

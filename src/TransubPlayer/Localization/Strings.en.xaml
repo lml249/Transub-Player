@@ -1259,4 +1259,23 @@ EN / source / dual 1/2/3 (when translation target = English) · sub V/0 · sync 
 Playlist L · prev/next P/N · mute M · screenshot S · clip C
 loop/reset speed [ / ] · fullscreen F/F11/Enter · top T · help F1</sys:String>
 
+    <sys:String x:Key="Str.Settings.ExternalApi.Title">External Translation API (OpenAI-compatible)</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.Hint">When enabled, live subtitles are translated via an external OpenAI-compatible API instead of local llama-server and GGUF models, avoiding local GPU contention with Whisper.</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.Enable">Use external OpenAI-compatible API instead of local translation model</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.BaseUrl">API Base URL</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.Model">Model Name</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ApiKey">API Key (optional)</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.EndpointHint">Accepts a root URL (e.g. https://api.deepseek.com), versioned path (e.g. .../v1 or .../api/v3), or full .../chat/completions endpoint.</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.TestButton">Test Connection</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.Testing">Testing external translation API…</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.TestOk">Connected ({0} ms): {1}</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.TestFail">Connection failed: {0}</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.NotConfigured">External translation API is incomplete (please enter a valid Base URL and model name).</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ModelsTabActive">External translation API active ({0}); local translation model is not required.</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.Headers">Custom HTTP Headers (optional)</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.HeadersHint">Leave empty if not needed. One Header-Name: Value per line (JSON object also supported), e.g. User-Agent: opencode/1.0.</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.LocalInstallSkipped">External translation API is enabled; downloading or installing local translation models is not required.</sys:String>
+    <sys:String x:Key="Str.Wizard.Install.MtExternalReady">Translation: External API (ready)</sys:String>
+    <sys:String x:Key="Str.Wizard.Install.MtExternalIncomplete">Translation: External API (configure URL and model under Settings → Advanced)</sys:String>
+
 </ResourceDictionary>

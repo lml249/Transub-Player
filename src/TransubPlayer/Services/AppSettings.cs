@@ -5,8 +5,43 @@ using TransubPlayer.Localization;
 
 namespace TransubPlayer.Services;
 
+internal sealed record ExternalTranslateConfig(
+    bool Enabled,
+    string BaseUrl,
+    string ApiKey,
+    string Model,
+    string Headers)
+{
+    /// <summary>
+    /// True only when toggling enabled state, or when external mode is active and any connection field changed.
+    /// Editing disabled draft fields while staying in local mode does not count as an effective change.
+    /// </summary>
+    public static bool HasEffectiveChange(ExternalTranslateConfig prev, ExternalTranslateConfig cur)
+    {
+        if (prev.Enabled != cur.Enabled)
+            return true;
+        if (!cur.Enabled)
+            return false;
+
+        return !string.Equals(
+                   prev.BaseUrl.Trim().TrimEnd('/'),
+                   cur.BaseUrl.Trim().TrimEnd('/'),
+                   StringComparison.Ordinal)
+               || !string.Equals(prev.ApiKey, cur.ApiKey, StringComparison.Ordinal)
+               || !string.Equals(prev.Model.Trim(), cur.Model.Trim(), StringComparison.Ordinal)
+               || !string.Equals(prev.Headers, cur.Headers, StringComparison.Ordinal);
+    }
+}
+
 public sealed class AppSettings
 {
+    private readonly object _externalTranslateGate = new();
+    private volatile ExternalTranslateConfig _externalTranslateConfig = new(false, "", "", "", "");
+    private long _externalTranslateVersion;
+
+    /// <summary>Monotonically increases whenever an effective external translation config change occurs.</summary>
+    [JsonIgnore]
+    public long ExternalTranslateVersion => Volatile.Read(ref _externalTranslateVersion);
     /// <summary>Optional Transub install folder for reusing MT / glossary / lexicons (not required).</summary>
     public string TransubInstallPath { get; set; } = "";
     /// <summary>Whisper.cpp backend: auto (Vulkan→CPU) | cpu | vulkan.</summary>
@@ -47,6 +82,119 @@ public sealed class AppSettings
     /// </summary>
     public string TranslateModelId { get; set; } = TranslateModels.TranslateGemma4B;
     public string TranslateUrl { get; set; } = "http://127.0.0.1:39281";
+    /// <summary>When true, call an external OpenAI-compatible API instead of local llama-server.</summary>
+    public bool ExternalTranslateApiEnabled
+    {
+        get => _externalTranslateConfig.Enabled;
+        set
+        {
+            lock (_externalTranslateGate)
+            {
+                var prev = _externalTranslateConfig;
+                var next = prev with { Enabled = value };
+                _externalTranslateConfig = next;
+                if (ExternalTranslateConfig.HasEffectiveChange(prev, next))
+                    Interlocked.Increment(ref _externalTranslateVersion);
+            }
+        }
+    }
+    /// <summary>Base URL for external OpenAI-compatible translation API (e.g. https://api.deepseek.com).</summary>
+    public string ExternalTranslateApiBaseUrl
+    {
+        get => _externalTranslateConfig.BaseUrl;
+        set
+        {
+            lock (_externalTranslateGate)
+            {
+                var prev = _externalTranslateConfig;
+                var next = prev with { BaseUrl = value ?? "" };
+                _externalTranslateConfig = next;
+                if (ExternalTranslateConfig.HasEffectiveChange(prev, next))
+                    Interlocked.Increment(ref _externalTranslateVersion);
+            }
+        }
+    }
+    /// <summary>Optional Bearer API key for the external translation API.</summary>
+    public string ExternalTranslateApiKey
+    {
+        get => _externalTranslateConfig.ApiKey;
+        set
+        {
+            lock (_externalTranslateGate)
+            {
+                var prev = _externalTranslateConfig;
+                var next = prev with { ApiKey = value ?? "" };
+                _externalTranslateConfig = next;
+                if (ExternalTranslateConfig.HasEffectiveChange(prev, next))
+                    Interlocked.Increment(ref _externalTranslateVersion);
+            }
+        }
+    }
+    /// <summary>Model name sent to the external translation API (e.g. deepseek-chat).</summary>
+    public string ExternalTranslateApiModel
+    {
+        get => _externalTranslateConfig.Model;
+        set
+        {
+            lock (_externalTranslateGate)
+            {
+                var prev = _externalTranslateConfig;
+                var next = prev with { Model = value ?? "" };
+                _externalTranslateConfig = next;
+                if (ExternalTranslateConfig.HasEffectiveChange(prev, next))
+                    Interlocked.Increment(ref _externalTranslateVersion);
+            }
+        }
+    }
+    /// <summary>Optional custom HTTP headers for external API (one `Name: Value` per line or JSON object).</summary>
+    public string ExternalTranslateApiHeaders
+    {
+        get => _externalTranslateConfig.Headers;
+        set
+        {
+            lock (_externalTranslateGate)
+            {
+                var prev = _externalTranslateConfig;
+                var next = prev with { Headers = value ?? "" };
+                _externalTranslateConfig = next;
+                if (ExternalTranslateConfig.HasEffectiveChange(prev, next))
+                    Interlocked.Increment(ref _externalTranslateVersion);
+            }
+        }
+    }
+
+    /// <summary>Return an atomic, immutable snapshot of all external translation API fields.</summary>
+    internal ExternalTranslateConfig GetExternalTranslateConfig() => _externalTranslateConfig;
+
+    /// <summary>Atomically replace all external translation API fields so background readers never see torn state.</summary>
+    internal void SetExternalTranslateConfig(
+        bool enabled,
+        string? baseUrl,
+        string? apiKey,
+        string? model,
+        string? headers)
+    {
+        var next = new ExternalTranslateConfig(
+            enabled,
+            baseUrl ?? "",
+            apiKey ?? "",
+            model ?? "",
+            headers ?? "");
+        lock (_externalTranslateGate)
+        {
+            var prev = _externalTranslateConfig;
+            _externalTranslateConfig = next;
+            if (ExternalTranslateConfig.HasEffectiveChange(prev, next))
+                Interlocked.Increment(ref _externalTranslateVersion);
+        }
+    }
+
+    internal void SetExternalTranslateConfig(ExternalTranslateConfig config)
+    {
+        if (config is null) return;
+        SetExternalTranslateConfig(config.Enabled, config.BaseUrl, config.ApiKey, config.Model, config.Headers);
+    }
+
     public bool AutoStartPreview { get; set; } = true;
     /// <summary>Pause after open until translated subtitle frontier covers WaitForZhMinutes.</summary>
     public bool WaitForFirstZhBeforePlay { get; set; }
@@ -354,6 +502,12 @@ public sealed class AppSettings
         TranslateModelId = copy.TranslateModelId;
         TranslateTarget = copy.TranslateTarget;
         TranslateUrl = copy.TranslateUrl;
+        SetExternalTranslateConfig(
+            copy.ExternalTranslateApiEnabled,
+            copy.ExternalTranslateApiBaseUrl,
+            copy.ExternalTranslateApiKey,
+            copy.ExternalTranslateApiModel,
+            copy.ExternalTranslateApiHeaders);
         AutoStartPreview = copy.AutoStartPreview;
         WaitForFirstZhBeforePlay = copy.WaitForFirstZhBeforePlay;
         PlayImmediatelyOnOpen = copy.PlayImmediatelyOnOpen;
@@ -477,6 +631,12 @@ public sealed class AppSettings
             settings.AsrBackend = AsrBackends.Normalize(settings.AsrBackend);
             settings.AsrGpuDevice = AsrGpuDevices.Normalize(settings.AsrGpuDevice);
             settings.TranslateModelId = TranslateModels.Normalize(settings.TranslateModelId);
+            settings.SetExternalTranslateConfig(
+                settings.ExternalTranslateApiEnabled,
+                settings.ExternalTranslateApiBaseUrl,
+                settings.ExternalTranslateApiKey,
+                settings.ExternalTranslateApiModel,
+                settings.ExternalTranslateApiHeaders);
             if (!root.TryGetProperty("translateTarget", out _))
                 settings.TranslateTarget = TranslateTargets.FromUiLanguage(settings.UiLanguage);
             else

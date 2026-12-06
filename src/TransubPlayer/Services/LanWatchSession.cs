@@ -14,7 +14,17 @@ internal sealed class LanWatchSession : IDisposable
     private readonly Func<CancellationToken, Task>? _yieldGpu;
     private readonly Func<string?>? _getDesktopMediaPath;
     private readonly object _cueLock = new();
+    private readonly object _externalTripGate = new();
+    private readonly SemaphoreSlim _mtRunGate = new(1, 1);
     private readonly List<Cue> _cues = [];
+    private ExternalTranslateConfig? _trippedExternalConfig;
+    private long _trippedExternalVersion;
+    private ExternalTranslateConfig? _externalFailStreakConfig;
+    private long _externalFailStreakVersion;
+    private int _externalFailStreak;
+    private int _asrDonePublished;
+    private string _sessionTarget = TranslateTargets.Zh;
+    private const int ExternalFailTripThreshold = 3;
 
     private AsrPipeline? _engine;
     private LlamaServerProcess? _llama;
@@ -84,6 +94,9 @@ internal sealed class LanWatchSession : IDisposable
         _waitSkipped = false;
         _waitPlayheadSec = 0;
         _scene = SceneProfiles.Resolve(_settings.SourceLanguage, mediaPath, out _);
+        Interlocked.Exchange(ref _asrDonePublished, 0);
+        lock (_cueLock)
+            _sessionTarget = TranslateTargets.Normalize(_settings.TranslateTarget);
         SetStatus(Loc.Format("Lan.Status.Opening", Path.GetFileName(mediaPath)));
 
         try
@@ -182,10 +195,22 @@ internal sealed class LanWatchSession : IDisposable
                 PreviewPaths.MarkAsrDone(mediaPath);
                 if (WantsMt())
                 {
-                    await EnsureTranslateAsync(ct).ConfigureAwait(false);
-                    await DrainTranslateAsync(ct).ConfigureAwait(false);
+                    try
+                    {
+                        await EnsureTranslateAsync(ct).ConfigureAwait(false);
+                        await DrainTranslateAsync(ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _log("LAN MT finish: " + ex.Message);
+                    }
                 }
 
+                Interlocked.Exchange(ref _asrDonePublished, 1);
                 SetStatus(Loc.Get("Lan.Status.AsrDone"));
                 NotifyChanged();
             },
@@ -258,6 +283,7 @@ internal sealed class LanWatchSession : IDisposable
         }
 
         PreviewPaths.ClearAsrDone(_mediaPath);
+        Interlocked.Exchange(ref _asrDonePublished, 0);
         NotifyChanged();
 
         var packs = await _engine.EnsureAsrModelAsync(ct).ConfigureAwait(false);
@@ -284,6 +310,7 @@ internal sealed class LanWatchSession : IDisposable
                 PreviewPaths.MarkAsrDone(_mediaPath!);
                 if (WantsMt())
                     await DrainTranslateAsync(ct).ConfigureAwait(false);
+                Interlocked.Exchange(ref _asrDonePublished, 1);
                 SetStatus(Loc.Get("Lan.Status.AsrDone"));
                 NotifyChanged();
             },
@@ -369,6 +396,7 @@ internal sealed class LanWatchSession : IDisposable
         _engine = null;
         try { _cts?.Dispose(); } catch { /* ignore */ }
         _cts = null;
+        try { _mtRunGate.Dispose(); } catch { /* ignore */ }
     }
 
     private async Task StopCoreAsync()
@@ -412,7 +440,12 @@ internal sealed class LanWatchSession : IDisposable
         _durationSec = 0;
         _reusedCache = false;
         _pausedDesktopPreview = false;
-        lock (_cueLock) _cues.Clear();
+        Interlocked.Exchange(ref _asrDonePublished, 0);
+        lock (_cueLock)
+        {
+            _cues.Clear();
+            _sessionTarget = TranslateTargets.Normalize(_settings.TranslateTarget);
+        }
         CueCount = 0;
         TranslatedCount = 0;
         SubFrontier = 0;
@@ -473,9 +506,23 @@ internal sealed class LanWatchSession : IDisposable
         if (incoming.Count == 0) return;
         PreviewTextSanitize.CleanAsrCues(incoming, _settings, _scene.ContentProfile);
         if (incoming.Count == 0) return;
-        PlaylistPrefetch.ApplyTranslationCache(incoming, _mediaPath, _settings.TranslateTarget);
+        string cacheTarget;
         lock (_cueLock)
         {
+            SyncSessionTargetLocked();
+            cacheTarget = _sessionTarget;
+        }
+        PlaylistPrefetch.ApplyTranslationCache(incoming, _mediaPath, cacheTarget);
+        lock (_cueLock)
+        {
+            SyncSessionTargetLocked();
+            if (!string.Equals(cacheTarget, _sessionTarget, StringComparison.OrdinalIgnoreCase))
+            {
+                // Target changed while reading cache outside lock — drop stale translations.
+                foreach (var c in incoming)
+                    c.Zh = null;
+            }
+
             // Same shrink guard as desktop PreviewSubtitleSync — empty/torn reads must not wipe cues.
             if (_cues.Count >= 8 && incoming.Count < _cues.Count * 3 / 4)
                 return;
@@ -544,13 +591,35 @@ internal sealed class LanWatchSession : IDisposable
         for (var i = 0; i < 40; i++)
         {
             ct.ThrowIfCancellationRequested();
+            if (!WantsMt()) break;
             var pending = CountPendingMt();
             if (pending == 0) break;
-            await TryTranslatePendingAsync(ct).ConfigureAwait(false);
+            await TryTranslatePendingAsync(ct, waitForInFlight: true).ConfigureAwait(false);
+            if (!WantsMt()) break;
             await Task.Delay(200, ct).ConfigureAwait(false);
         }
 
-        PersistTranslation();
+        string target;
+        lock (_cueLock)
+        {
+            SyncSessionTargetLocked();
+            target = _sessionTarget;
+        }
+        PersistTranslation(target);
+    }
+
+    private bool SyncSessionTargetLocked()
+    {
+        var curTarget = TranslateTargets.Normalize(_settings.TranslateTarget);
+        if (string.Equals(curTarget, _sessionTarget, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        _sessionTarget = curTarget;
+        foreach (var c in _cues)
+            c.Zh = null;
+        TranslatedCount = 0;
+        ZhFrontier = 0;
+        return true;
     }
 
     private int CountPendingMt()
@@ -564,27 +633,60 @@ internal sealed class LanWatchSession : IDisposable
         }
     }
 
-    private async Task TryTranslatePendingAsync(CancellationToken ct)
+    private async Task TryTranslatePendingAsync(CancellationToken ct, bool waitForInFlight = false)
     {
         if (!WantsMt()) return;
-        List<Cue> work;
-        lock (_cueLock)
-        {
-            work = _cues
-                .Where(c => !string.IsNullOrWhiteSpace(c.Text)
-                            && string.IsNullOrWhiteSpace(c.Zh)
-                            && !PreviewTextSanitize.IsPlaceholderText(c.Text))
-                .Take(8)
-                .ToList();
-        }
 
-        if (work.Count == 0) return;
-
+        bool entered;
         try
         {
+            entered = waitForInFlight
+                ? await WaitMtRunGateAsync(ct).ConfigureAwait(false)
+                : await _mtRunGate.WaitAsync(0, ct).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        if (!entered) return;
+
+        ExternalTranslateConfig? activeExt = null;
+        long activeExtVersion = 0;
+        try
+        {
+            if (!WantsMt()) return;
+            List<Cue> work;
+            string batchTarget;
+            bool targetChanged;
+            lock (_cueLock)
+            {
+                targetChanged = SyncSessionTargetLocked();
+                batchTarget = _sessionTarget;
+                work = _cues
+                    .Where(c => !string.IsNullOrWhiteSpace(c.Text)
+                                && string.IsNullOrWhiteSpace(c.Zh)
+                                && !PreviewTextSanitize.IsPlaceholderText(c.Text))
+                    .Take(8)
+                    .ToList();
+            }
+
+            if (targetChanged)
+                NotifyChanged();
+
+            if (work.Count == 0) return;
+
             await EnsureTranslateAsync(ct).ConfigureAwait(false);
-            var route = MtRoute.Resolve(_scene.Language, _settings.TranslateTarget, _scene.ContentProfile);
-            using var translate = TranslateClient.ForUrl(_settings.TranslateUrl);
+            var route = MtRoute.Resolve(_scene.Language, batchTarget, _scene.ContentProfile);
+            var ext = _settings.GetExternalTranslateConfig();
+            var extVersion = _settings.ExternalTranslateVersion;
+            activeExt = ext;
+            activeExtVersion = extVersion;
+            if (ext.Enabled && IsExternalConfigTripped(ext, extVersion))
+                return;
+            using var translate = ext.Enabled
+                ? TranslateClient.ForConfig(ext)
+                : TranslateClient.ForUrl(_settings.TranslateUrl);
             var raw = await translate.TranslateBatchAsync(
                 work.Select(c => c.Text).ToList(),
                 ct,
@@ -595,20 +697,45 @@ internal sealed class LanWatchSession : IDisposable
             if (map.Count == 0)
             {
                 _mtFailStreak++;
-                if (_mtFailStreak <= 3 || _mtFailStreak % 10 == 0)
+                if (ext.Enabled)
+                {
+                    OnExternalTranslateFailed(ext, extVersion, isFatal: false);
+                    if (_mtFailStreak <= 3 || _mtFailStreak % 10 == 0)
+                        _log("LAN 外部翻译 API 返回空结果或格式无法解析");
+                }
+                else if (_mtFailStreak <= 3 || _mtFailStreak % 10 == 0)
+                {
                     _log("LAN MT empty/unparsed · " + raw.Replace('\n', ' ')[..Math.Min(120, raw.Length)]);
+                }
                 return;
+            }
+
+            if (ext.Enabled)
+            {
+                var curExt = _settings.GetExternalTranslateConfig();
+                if (curExt.Enabled
+                    && _settings.ExternalTranslateVersion == extVersion
+                    && !ExternalTranslateConfig.HasEffectiveChange(ext, curExt))
+                {
+                    OnExternalTranslateSucceeded();
+                }
             }
 
             var changed = false;
             lock (_cueLock)
             {
+                if (!string.Equals(batchTarget, _sessionTarget, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(batchTarget, TranslateTargets.Normalize(_settings.TranslateTarget), StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
                 for (var i = 0; i < work.Count; i++)
                 {
                     if (!map.TryGetValue(i + 1, out var zh) || string.IsNullOrWhiteSpace(zh)) continue;
                     zh = PreviewTextSanitize.SanitizeMt(zh, work[i].Text, _settings, _scene.ContentProfile);
                     if (PreviewTextSanitize.IsPlaceholderText(zh)
-                        || PreviewTextSanitize.LooksLikeWrongTargetScript(zh, _settings.TranslateTarget))
+                        || PreviewTextSanitize.LooksLikeWrongTargetScript(zh, batchTarget))
                         continue;
                     var live = _cues.FirstOrDefault(c =>
                         Math.Abs(c.Start - work[i].Start) < 0.02
@@ -628,7 +755,7 @@ internal sealed class LanWatchSession : IDisposable
             if (changed)
             {
                 _mtFailStreak = 0;
-                PersistTranslation();
+                PersistTranslation(batchTarget);
                 NotifyChanged();
             }
         }
@@ -636,28 +763,80 @@ internal sealed class LanWatchSession : IDisposable
         {
             throw;
         }
-        catch (Exception ex)
+        catch (ExternalTranslateException ex)
         {
+            if (activeExt is not null && activeExt.Enabled)
+            {
+                var curExt = _settings.GetExternalTranslateConfig();
+                if (!curExt.Enabled
+                    || _settings.ExternalTranslateVersion != activeExtVersion
+                    || ExternalTranslateConfig.HasEffectiveChange(activeExt, curExt))
+                    return;
+                OnExternalTranslateFailed(activeExt, activeExtVersion, ex.IsFatal);
+            }
             _mtFailStreak++;
             _log("LAN MT: " + ex.Message);
-            if (_mtFailStreak is 1 or 3 or 10)
+            if (Volatile.Read(ref _asrDonePublished) == 0
+                && (_mtFailStreak is 1 or 3 or 10 || ex.IsFatal))
                 SetStatus(Loc.Format("Lan.Status.MtFailed", ex.Message));
+        }
+        catch (Exception ex)
+        {
+            if (activeExt is not null && activeExt.Enabled)
+            {
+                var curExt = _settings.GetExternalTranslateConfig();
+                if (!curExt.Enabled
+                    || _settings.ExternalTranslateVersion != activeExtVersion
+                    || ExternalTranslateConfig.HasEffectiveChange(activeExt, curExt))
+                    return;
+                OnExternalTranslateFailed(activeExt, activeExtVersion, false);
+                _mtFailStreak++;
+                _log("LAN MT: 外部翻译 API 请求失败");
+                if (Volatile.Read(ref _asrDonePublished) == 0 && _mtFailStreak is 1 or 3 or 10)
+                    SetStatus(Loc.Format("Lan.Status.MtFailed", "外部翻译 API 请求失败"));
+            }
+            else
+            {
+                _mtFailStreak++;
+                _log("LAN MT: " + ex.Message);
+                if (Volatile.Read(ref _asrDonePublished) == 0 && _mtFailStreak is 1 or 3 or 10)
+                    SetStatus(Loc.Format("Lan.Status.MtFailed", ex.Message));
+            }
+        }
+        finally
+        {
+            try { _mtRunGate.Release(); } catch (ObjectDisposedException) { /* shutdown */ }
         }
     }
 
-    private void PersistTranslation()
+    private async Task<bool> WaitMtRunGateAsync(CancellationToken ct)
+    {
+        await _mtRunGate.WaitAsync(ct).ConfigureAwait(false);
+        return true;
+    }
+
+    private void PersistTranslation(string target)
     {
         if (_mediaPath is null) return;
         List<Cue> snap;
-        lock (_cueLock) snap = _cues.Select(CloneCue).ToList();
+        lock (_cueLock)
+        {
+            if (!string.Equals(target, _sessionTarget, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(target, TranslateTargets.Normalize(_settings.TranslateTarget), StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            snap = _cues.Select(CloneCue).ToList();
+        }
         try
         {
             SubtitleFile.WriteDisplaySrt(
-                PreviewPaths.TranslatedPreviewSrt(_mediaPath, _settings.TranslateTarget),
+                PreviewPaths.TranslatedPreviewSrt(_mediaPath, target),
                 snap,
                 SubtitleDisplayMode.Zh);
             SubtitleFile.WriteDisplaySrt(PreviewPaths.DualSrt(_mediaPath), snap, SubtitleDisplayMode.Dual);
-            PlaylistPrefetch.SaveTranslationCache(_mediaPath, _settings.TranslateTarget, snap);
+            PlaylistPrefetch.SaveTranslationCache(_mediaPath, target, snap);
         }
         catch (Exception ex)
         {
@@ -669,8 +848,15 @@ internal sealed class LanWatchSession : IDisposable
     {
         if (!_settings.TranslateEnabled) return false;
         var route = MtRoute.Resolve(_scene.Language, _settings.TranslateTarget, _scene.ContentProfile);
+        var ext = _settings.GetExternalTranslateConfig();
+        var extVersion = _settings.ExternalTranslateVersion;
+        if (!ext.Enabled)
+            ClearExternalTranslateCircuit();
+        else if (IsExternalConfigTripped(ext, extVersion))
+            return false;
         return MtRoute.WantsTranslation(route)
-               && TranslateModels.SupportsRoute(_settings.TranslateModelId, route);
+               && (ext.Enabled
+                   || TranslateModels.SupportsRoute(_settings.TranslateModelId, route));
     }
 
     private bool ShowingZhPending()
@@ -716,6 +902,27 @@ internal sealed class LanWatchSession : IDisposable
     private async Task EnsureTranslateAsync(CancellationToken ct)
     {
         if (!WantsMt()) return;
+        var ext = _settings.GetExternalTranslateConfig();
+        var extVersion = _settings.ExternalTranslateVersion;
+        if (ext.Enabled)
+        {
+            if (_llama is not null)
+            {
+                try { _llama.Stop(); } catch { /* ignore */ }
+            }
+
+            if (IsExternalConfigTripped(ext, extVersion))
+                return;
+
+            if (!TranslateClient.IsExternalApiConfigured(ext))
+            {
+                OnExternalTranslateFailed(ext, extVersion, isFatal: true);
+                throw new ExternalTranslateException(Loc.Get("Settings.ExternalApi.NotConfigured"), isFatal: true);
+            }
+            return;
+        }
+
+        ClearExternalTranslateCircuit();
         var url = string.IsNullOrWhiteSpace(_settings.TranslateUrl)
             ? LlamaServerProcess.DefaultBaseUrl
             : _settings.TranslateUrl.Trim().TrimEnd('/');
@@ -730,10 +937,134 @@ internal sealed class LanWatchSession : IDisposable
             // need local spawn
         }
 
+        // Re-check atomic config after async /health probe in case external API was toggled on.
+        ext = _settings.GetExternalTranslateConfig();
+        extVersion = _settings.ExternalTranslateVersion;
+        if (ext.Enabled)
+        {
+            if (_llama is not null)
+            {
+                try { _llama.Stop(); } catch { /* ignore */ }
+            }
+
+            if (IsExternalConfigTripped(ext, extVersion))
+                return;
+
+            if (!TranslateClient.IsExternalApiConfigured(ext))
+            {
+                OnExternalTranslateFailed(ext, extVersion, isFatal: true);
+                throw new ExternalTranslateException(Loc.Get("Settings.ExternalApi.NotConfigured"), isFatal: true);
+            }
+            return;
+        }
+
         _llama ??= new LlamaServerProcess();
         await _llama.EnsureRunningAsync(_settings, _log, ct, preferCpu: true).ConfigureAwait(false);
+        if (_settings.GetExternalTranslateConfig().Enabled)
+        {
+            try { _llama.Stop(); } catch { /* ignore */ }
+            return;
+        }
+
         if (!string.IsNullOrWhiteSpace(_llama.BaseUrl))
             _settings.TranslateUrl = _llama.BaseUrl;
+    }
+
+    private void OnExternalTranslateFailed(ExternalTranslateConfig cfg, long version, bool isFatal)
+    {
+        bool trippedNow;
+        lock (_externalTripGate)
+        {
+            var cur = _settings.GetExternalTranslateConfig();
+            if (!cur.Enabled
+                || _settings.ExternalTranslateVersion != version
+                || ExternalTranslateConfig.HasEffectiveChange(cfg, cur))
+            {
+                return;
+            }
+
+            if (_externalFailStreakConfig is null
+                || _externalFailStreakVersion != version
+                || ExternalTranslateConfig.HasEffectiveChange(_externalFailStreakConfig, cfg))
+            {
+                _externalFailStreak = 0;
+                _externalFailStreakConfig = cfg;
+                _externalFailStreakVersion = version;
+            }
+
+            if (isFatal)
+            {
+                trippedNow = _trippedExternalConfig is null
+                    || _trippedExternalVersion != version
+                    || ExternalTranslateConfig.HasEffectiveChange(_trippedExternalConfig, cfg);
+                _trippedExternalConfig = cfg;
+                _trippedExternalVersion = version;
+                _externalFailStreak = ExternalFailTripThreshold;
+            }
+            else
+            {
+                _externalFailStreak++;
+                if (_externalFailStreak >= ExternalFailTripThreshold)
+                {
+                    trippedNow = _trippedExternalConfig is null
+                        || _trippedExternalVersion != version
+                        || ExternalTranslateConfig.HasEffectiveChange(_trippedExternalConfig, cfg);
+                    _trippedExternalConfig = cfg;
+                    _trippedExternalVersion = version;
+                }
+                else
+                {
+                    trippedNow = false;
+                }
+            }
+        }
+
+        if (trippedNow)
+            _log(isFatal ? "LAN 外部翻译 API 致命错误，已熔断" : "LAN 外部翻译 API 连续失败已达上限，已熔断");
+    }
+
+    private void OnExternalTranslateSucceeded()
+    {
+        ClearExternalTranslateCircuit();
+    }
+
+    private void ClearExternalTranslateCircuit()
+    {
+        lock (_externalTripGate)
+        {
+            _externalFailStreak = 0;
+            _externalFailStreakConfig = null;
+            _externalFailStreakVersion = 0;
+            _trippedExternalConfig = null;
+            _trippedExternalVersion = 0;
+        }
+    }
+
+    private bool IsExternalConfigTripped(ExternalTranslateConfig current, long currentVersion)
+    {
+        if (!current.Enabled)
+        {
+            ClearExternalTranslateCircuit();
+            return false;
+        }
+
+        lock (_externalTripGate)
+        {
+            if (_trippedExternalConfig is null)
+                return false;
+            if (_trippedExternalVersion == currentVersion
+                && !ExternalTranslateConfig.HasEffectiveChange(_trippedExternalConfig, current))
+            {
+                return true;
+            }
+
+            _trippedExternalConfig = null;
+            _trippedExternalVersion = 0;
+            _externalFailStreak = 0;
+            _externalFailStreakConfig = null;
+            _externalFailStreakVersion = 0;
+            return false;
+        }
     }
 
     private void SetStatus(string text)
