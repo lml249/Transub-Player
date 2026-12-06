@@ -2552,6 +2552,7 @@ internal sealed class PreviewController : IDisposable
         string? prevExternalApiKey = null,
         string? prevExternalApiModel = null,
         string? prevExternalApiHeaders = null,
+        string? prevExternalApiThinkingMode = null,
         CancellationToken ct = default)
     {
         var osdParts = new List<string>();
@@ -2597,7 +2598,8 @@ internal sealed class PreviewController : IDisposable
             prevExternalApiBaseUrl ?? curExt.BaseUrl,
             prevExternalApiKey ?? curExt.ApiKey,
             prevExternalApiModel ?? curExt.Model,
-            prevExternalApiHeaders ?? curExt.Headers);
+            prevExternalApiHeaders ?? curExt.Headers,
+            prevExternalApiThinkingMode ?? curExt.ThinkingMode);
         var externalApiChanged = ExternalTranslateConfig.HasEffectiveChange(prevExt, curExt);
 
         if (externalApiChanged)

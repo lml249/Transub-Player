@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 namespace TransubPlayer.Services;
@@ -84,11 +85,12 @@ internal sealed class TranslateClient : IDisposable
     private readonly string _modelName;
     private readonly string _apiKey;
     private readonly IReadOnlyList<KeyValuePair<string, string>> _customHeaders;
+    private readonly string _thinkingMode;
     public string BaseUrl { get; }
     public bool IsExternal => _isExternal;
 
     public TranslateClient(string baseUrl, HttpClient? http = null)
-        : this(baseUrl, modelName: "hymt", apiKey: null, isExternal: false, customHeaders: null, http: http)
+        : this(baseUrl, modelName: "hymt", apiKey: null, isExternal: false, customHeaders: null, http: http, thinkingMode: null)
     {
     }
 
@@ -98,11 +100,13 @@ internal sealed class TranslateClient : IDisposable
         string? apiKey,
         bool isExternal,
         string? customHeaders = null,
-        HttpClient? http = null)
+        HttpClient? http = null,
+        string? thinkingMode = null)
     {
         _isExternal = isExternal;
         _apiKey = isExternal ? (apiKey ?? "").Trim() : "";
         _customHeaders = isExternal ? ParseCustomHeaders(customHeaders) : [];
+        _thinkingMode = isExternal ? ExternalThinkingModes.Normalize(thinkingMode) : ExternalThinkingModes.Default;
 
         if (isExternal)
         {
@@ -146,7 +150,8 @@ internal sealed class TranslateClient : IDisposable
             config.Model,
             config.ApiKey,
             isExternal: true,
-            customHeaders: config.Headers);
+            customHeaders: config.Headers,
+            thinkingMode: config.ThinkingMode);
 
     /// <summary>Build a client for either the external OpenAI-compatible API or local llama-server.</summary>
     public static TranslateClient ForSettings(AppSettings settings)
@@ -369,7 +374,7 @@ internal sealed class TranslateClient : IDisposable
                 route,
                 contentProfile: null,
                 translateModelId: null,
-                maxTokens: 64,
+                maxTokens: 512,
                 timeoutCts.Token).ConfigureAwait(false);
             var map = ParseNumbered(raw, 1);
             var preview = map.TryGetValue(1, out var line) && !string.IsNullOrWhiteSpace(line)
@@ -393,6 +398,7 @@ internal sealed class TranslateClient : IDisposable
         }
         catch (ExternalTranslateException ex)
         {
+            PlayerLog.WriteEngine("外部翻译 API 测试：" + ex.Message);
             return new ExternalApiTestResult(false, ex.Message, sw.ElapsedMilliseconds);
         }
         catch (HttpRequestException)
@@ -420,7 +426,9 @@ internal sealed class TranslateClient : IDisposable
         if (route.IsOff)
             route = MtRoute.Resolve(SourceLanguages.Ja, TranslateTargets.Zh, contentProfile);
         var profile = contentProfile ?? route.ContentProfile;
-        var maxTokens = Math.Clamp(lines.Count * 96, 256, 2048);
+        var maxTokens = _isExternal
+            ? Math.Clamp(lines.Count * 256, 2048, 8192)
+            : Math.Clamp(lines.Count * 96, 256, 2048);
         return await SendChatCompletionsAsync(lines, route, profile, translateModelId, maxTokens, ct)
             .ConfigureAwait(false);
     }
@@ -443,29 +451,62 @@ internal sealed class TranslateClient : IDisposable
 
         // Align with Transub hymt-translate-core subtitle knobs (not raw Hy-MT defaults).
         // Local mode keeps alias "hymt" so llama-server -a hymt keeps working for any GGUF.
-        var body = new
+        HttpContent requestContent;
+        if (_isExternal)
         {
-            model = _isExternal ? _modelName : "hymt",
-            temperature = 0.3,
-            top_p = 0.6,
-            max_tokens = maxTokens,
-            messages = new object[]
+            var bodyObj = new JsonObject
             {
-                new
+                ["model"] = _modelName,
+                ["temperature"] = 0.3,
+                ["top_p"] = 0.6,
+                ["max_tokens"] = maxTokens,
+                ["messages"] = new JsonArray
                 {
-                    role = "system",
-                    content = systemPrompt,
+                    new JsonObject { ["role"] = "system", ["content"] = systemPrompt },
+                    new JsonObject { ["role"] = "user", ["content"] = numbered },
                 },
-                new
+            };
+            switch (_thinkingMode)
+            {
+                case ExternalThinkingModes.ThinkingDisabled:
+                    bodyObj["thinking"] = new JsonObject { ["type"] = "disabled" };
+                    break;
+                case ExternalThinkingModes.ReasoningNone:
+                    bodyObj["reasoning_effort"] = "none";
+                    break;
+                case ExternalThinkingModes.EnableThinkingFalse:
+                    bodyObj["enable_thinking"] = false;
+                    break;
+            }
+            requestContent = JsonContent.Create(bodyObj);
+        }
+        else
+        {
+            var body = new
+            {
+                model = "hymt",
+                temperature = 0.3,
+                top_p = 0.6,
+                max_tokens = maxTokens,
+                messages = new object[]
                 {
-                    role = "user",
-                    content = numbered,
+                    new
+                    {
+                        role = "system",
+                        content = systemPrompt,
+                    },
+                    new
+                    {
+                        role = "user",
+                        content = numbered,
+                    },
                 },
-            },
-        };
+            };
+            requestContent = JsonContent.Create(body);
+        }
 
         using var req = CreateRequest(HttpMethod.Post, _chatCompletionsUrl);
-        req.Content = JsonContent.Create(body);
+        req.Content = requestContent;
         HttpResponseMessage res;
         try
         {
@@ -506,8 +547,7 @@ internal sealed class TranslateClient : IDisposable
             }
             try
             {
-                var content = ExtractChoiceText(json);
-                return StripReasoning(content);
+                return ExtractChoiceText(json, _isExternal);
             }
             catch (JsonException) when (_isExternal)
             {
@@ -560,7 +600,7 @@ internal sealed class TranslateClient : IDisposable
         return req;
     }
 
-    private static string ExtractChoiceText(string json)
+    private static string ExtractChoiceText(string json, bool isExternal = false)
     {
         using var doc = JsonDocument.Parse(json);
         if (!doc.RootElement.TryGetProperty("choices", out var choices)
@@ -572,33 +612,68 @@ internal sealed class TranslateClient : IDisposable
 
         var first = choices[0];
         if (!first.TryGetProperty("message", out var message)
-            || !message.TryGetProperty("content", out var contentEl))
+            || message.ValueKind != JsonValueKind.Object)
         {
             throw new InvalidOperationException("翻译接口返回缺少 message.content 字段");
         }
 
-        if (contentEl.ValueKind == JsonValueKind.String)
-            return contentEl.GetString() ?? "";
-
-        if (contentEl.ValueKind == JsonValueKind.Array)
+        var hasContent = message.TryGetProperty("content", out var contentEl);
+        var rawContent = "";
+        if (hasContent)
         {
-            var parts = new List<string>();
-            foreach (var item in contentEl.EnumerateArray())
+            if (contentEl.ValueKind == JsonValueKind.String)
             {
-                if (item.ValueKind == JsonValueKind.Object
-                    && item.TryGetProperty("text", out var textEl)
-                    && textEl.ValueKind == JsonValueKind.String)
-                {
-                    var text = textEl.GetString();
-                    if (!string.IsNullOrEmpty(text))
-                        parts.Add(text);
-                }
+                rawContent = contentEl.GetString() ?? "";
             }
+            else if (contentEl.ValueKind == JsonValueKind.Array)
+            {
+                var parts = new List<string>();
+                foreach (var item in contentEl.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.Object
+                        && item.TryGetProperty("text", out var textEl)
+                        && textEl.ValueKind == JsonValueKind.String)
+                    {
+                        var part = textEl.GetString();
+                        if (!string.IsNullOrEmpty(part))
+                            parts.Add(part);
+                    }
+                }
 
-            return string.Join("", parts);
+                rawContent = string.Join("", parts);
+            }
         }
 
-        return "";
+        var cleaned = StripReasoning(rawContent);
+        if (isExternal && string.IsNullOrWhiteSpace(cleaned))
+        {
+            var truncated = first.TryGetProperty("finish_reason", out var finishEl)
+                && finishEl.ValueKind == JsonValueKind.String
+                && string.Equals(finishEl.GetString(), "length", StringComparison.OrdinalIgnoreCase);
+            var hasThinkTag = rawContent.IndexOf("<think>", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (truncated || HasNonEmptyReasoning(message) || hasThinkTag)
+            {
+                throw new ExternalTranslateException(
+                    "外部翻译 API 返回正文为空（模型思考耗尽 max_tokens，请在外部 API 设置中选择「关闭思考」或更换非思考模型）",
+                    statusCode: null,
+                    isFatal: false);
+            }
+        }
+
+        if (!hasContent)
+            throw new InvalidOperationException("翻译接口返回缺少 message.content 字段");
+
+        return cleaned;
+    }
+
+    private static bool HasNonEmptyReasoning(JsonElement message)
+    {
+        return (message.TryGetProperty("reasoning_content", out var rc)
+                && rc.ValueKind == JsonValueKind.String
+                && !string.IsNullOrWhiteSpace(rc.GetString()))
+               || (message.TryGetProperty("reasoning", out var r)
+                   && r.ValueKind == JsonValueKind.String
+                   && !string.IsNullOrWhiteSpace(r.GetString()));
     }
 
     public static Dictionary<int, string> ParseNumbered(string raw, int expected)

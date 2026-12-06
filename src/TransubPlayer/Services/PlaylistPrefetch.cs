@@ -10,6 +10,7 @@ namespace TransubPlayer.Services;
 internal sealed class PlaylistPrefetch
 {
     private const int MaxQueue = 24;
+    private static readonly object s_translationCacheLock = new();
 
     private readonly AppSettings _settings;
     private readonly AsrPipeline _engine;
@@ -376,8 +377,29 @@ internal sealed class PlaylistPrefetch
             return;
         }
 
-        const int batch = 8;
-        var work = cues.Where(c => !PreviewTextSanitize.IsPlaceholderText(c.Text)).ToList();
+        ApplyTranslationCache(cues, mediaPath, startTarget);
+        foreach (var c in cues)
+        {
+            if (!string.IsNullOrWhiteSpace(c.Zh)
+                && (PreviewTextSanitize.IsPlaceholderText(c.Zh)
+                    || PreviewTextSanitize.LooksLikeWrongTargetScript(c.Zh, startTarget)))
+            {
+                c.Zh = null;
+            }
+        }
+
+        var cachedZh = new Dictionary<Cue, string>(ReferenceEqualityComparer.Instance);
+        foreach (var c in cues)
+        {
+            if (!string.IsNullOrWhiteSpace(c.Zh))
+                cachedZh[c] = c.Zh;
+        }
+
+        var batch = startExt.Enabled ? 20 : 8;
+        var work = cues
+            .Where(c => string.IsNullOrWhiteSpace(c.Zh) && !PreviewTextSanitize.IsPlaceholderText(c.Text))
+            .ToList();
+        var translatedAny = false;
         for (var i = 0; i < work.Count; i += batch)
         {
             ct.ThrowIfCancellationRequested();
@@ -390,7 +412,7 @@ internal sealed class PlaylistPrefetch
             if (_isTranslateReady is not null && !_isTranslateReady())
             {
                 _log("列表预生成翻译已中断：翻译服务未就绪或已熔断");
-                return;
+                break;
             }
 
             var curExt = _settings.GetExternalTranslateConfig();
@@ -418,7 +440,7 @@ internal sealed class PlaylistPrefetch
             {
                 _onExternalTranslateFailed?.Invoke(batchEpoch, curExtVersion, curExt, ex.IsFatal);
                 _log($"列表预生成外部翻译失败：{ex.Message}");
-                return;
+                break;
             }
 
             var map = TranslateClient.ParseNumbered(raw, slice.Count);
@@ -426,7 +448,9 @@ internal sealed class PlaylistPrefetch
             {
                 if (map.Count == 0)
                 {
-                    _onExternalTranslateFailed?.Invoke(batchEpoch, curExtVersion, curExt, false);
+                    var tripped = _onExternalTranslateFailed?.Invoke(batchEpoch, curExtVersion, curExt, false) ?? false;
+                    if (tripped)
+                        break;
                     continue;
                 }
 
@@ -444,13 +468,27 @@ internal sealed class PlaylistPrefetch
                 zh = PreviewTextSanitize.SanitizeMt(zh, slice[j].Text, _settings, scene.ContentProfile);
                 if (!PreviewTextSanitize.IsPlaceholderText(zh)
                     && !PreviewTextSanitize.LooksLikeWrongTargetScript(zh, startTarget))
+                {
                     slice[j].Zh = zh;
+                    translatedAny = true;
+                }
             }
         }
 
         if (HasConfigDrifted())
         {
             _log("列表预生成翻译已放弃写盘：翻译设置已变更");
+            return;
+        }
+
+        if (!translatedAny)
+        {
+            if (work.Count > 0 || !cues.Any(c => !string.IsNullOrWhiteSpace(c.Zh)))
+                return;
+
+            SubtitleFile.WriteDisplaySrt(PreviewPaths.TranslatedPreviewSrt(mediaPath, startTarget), cues, SubtitleDisplayMode.Zh);
+            SubtitleFile.WriteDisplaySrt(PreviewPaths.DualSrt(mediaPath), cues, SubtitleDisplayMode.Dual);
+            SubtitleFile.WriteDisplaySrt(PreviewPaths.DisplaySrt(mediaPath), cues, SubtitleDisplayMode.Zh);
             return;
         }
 
@@ -461,10 +499,21 @@ internal sealed class PlaylistPrefetch
                 c.Zh = null;
         }
 
+        foreach (var (cue, prevZh) in cachedZh)
+        {
+            if (string.IsNullOrWhiteSpace(cue.Zh))
+                cue.Zh = prevZh;
+        }
+
+        var hasNewEffectiveZh = cues.Any(c => !cachedZh.ContainsKey(c) && !string.IsNullOrWhiteSpace(c.Zh));
+        if (!hasNewEffectiveZh)
+            return;
+
+        ApplyTranslationCache(cues, mediaPath, startTarget, onlyMissing: true);
+        SaveTranslationCache(mediaPath, startTarget, cues);
         SubtitleFile.WriteDisplaySrt(PreviewPaths.TranslatedPreviewSrt(mediaPath, startTarget), cues, SubtitleDisplayMode.Zh);
         SubtitleFile.WriteDisplaySrt(PreviewPaths.DualSrt(mediaPath), cues, SubtitleDisplayMode.Dual);
         SubtitleFile.WriteDisplaySrt(PreviewPaths.DisplaySrt(mediaPath), cues, SubtitleDisplayMode.Zh);
-        SaveTranslationCache(mediaPath, startTarget, cues);
     }
 
     public static void SaveTranslationCache(string mediaPath, string? translateTarget, IReadOnlyList<Cue> cues)
@@ -472,13 +521,39 @@ internal sealed class PlaylistPrefetch
         try
         {
             var path = PreviewPaths.TranslationCachePath(mediaPath, translateTarget);
-            var lines = cues
-                .Where(c => !string.IsNullOrWhiteSpace(c.Zh))
-                .Select(c => $"{c.Start:0.00}\t{c.Text.Replace('\t', ' ')}\t{c.Zh!.Replace('\t', ' ')}");
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            var tmp = path + ".tmp";
-            File.WriteAllLines(tmp, lines);
-            File.Move(tmp, path, overwrite: true);
+            lock (s_translationCacheLock)
+            {
+                var orderedKeys = new List<(string Start, string Text)>();
+                var merged = new Dictionary<(string Start, string Text), string>();
+
+                if (File.Exists(path))
+                {
+                    foreach (var line in File.ReadAllLines(path))
+                    {
+                        var parts = line.Split('\t');
+                        if (parts.Length < 3 || string.IsNullOrWhiteSpace(parts[2])) continue;
+                        var key = (parts[0], parts[1]);
+                        if (!merged.ContainsKey(key))
+                            orderedKeys.Add(key);
+                        merged[key] = parts[2];
+                    }
+                }
+
+                foreach (var c in cues)
+                {
+                    if (string.IsNullOrWhiteSpace(c.Zh)) continue;
+                    var key = ($"{c.Start:0.00}", c.Text.Replace('\t', ' '));
+                    if (!merged.ContainsKey(key))
+                        orderedKeys.Add(key);
+                    merged[key] = c.Zh.Replace('\t', ' ');
+                }
+
+                var lines = orderedKeys.Select(k => $"{k.Start}\t{k.Text}\t{merged[k]}");
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                var tmp = path + ".tmp";
+                File.WriteAllLines(tmp, lines);
+                File.Move(tmp, path, overwrite: true);
+            }
         }
         catch
         {
@@ -486,24 +561,43 @@ internal sealed class PlaylistPrefetch
         }
     }
 
-    public static void ApplyTranslationCache(List<Cue> cues, string mediaPath, string? translateTarget)
+    public static void ApplyTranslationCache(
+        List<Cue> cues,
+        string mediaPath,
+        string? translateTarget,
+        bool onlyMissing = false)
     {
         try
         {
             var path = PreviewPaths.TranslationCachePath(mediaPath, translateTarget);
-            if (!File.Exists(path)) return;
-            var map = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var line in File.ReadAllLines(path))
+            string[] lines;
+            lock (s_translationCacheLock)
+            {
+                if (!File.Exists(path)) return;
+                lines = File.ReadAllLines(path);
+            }
+
+            var normTarget = string.IsNullOrWhiteSpace(translateTarget)
+                ? null
+                : TranslateTargets.Normalize(translateTarget);
+            var map = new Dictionary<(string Start, string Text), string>();
+            foreach (var line in lines)
             {
                 var parts = line.Split('\t');
-                if (parts.Length < 3) continue;
-                map[$"{parts[0]}|{parts[1]}"] = parts[2];
+                if (parts.Length < 3 || string.IsNullOrWhiteSpace(parts[2])) continue;
+                map[(parts[0], parts[1])] = parts[2];
             }
 
             foreach (var c in cues)
             {
-                if (map.TryGetValue($"{c.Start:0.00}|{c.Text}", out var zh))
-                    c.Zh = zh;
+                if (onlyMissing && !string.IsNullOrWhiteSpace(c.Zh)) continue;
+                var key = ($"{c.Start:0.00}", c.Text.Replace('\t', ' '));
+                if (!map.TryGetValue(key, out var zh)) continue;
+                if (onlyMissing
+                    && (PreviewTextSanitize.IsPlaceholderText(zh)
+                        || (normTarget is not null && PreviewTextSanitize.LooksLikeWrongTargetScript(zh, normTarget))))
+                    continue;
+                c.Zh = zh;
             }
         }
         catch

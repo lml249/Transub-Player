@@ -25,8 +25,17 @@ public partial class SetupWizardWindow : Window
     private bool _allowClose;
     private bool _assocChoiceInitialized;
     private bool _uiLangBoxSync;
+    private bool _populatingCombos;
     private string _uiLangSyncAnchor = UiLanguages.Auto;
     private CancellationTokenSource? _workCts;
+    private CancellationTokenSource? _testCts;
+
+    /// <summary>True when the user committed preferences or completed the wizard.</summary>
+    public bool PreferencesCommitted { get; private set; }
+    /// <summary>True when the user changed the interface language in the wizard.</summary>
+    public bool UiLanguageModified { get; private set; }
+    /// <summary>True when the wizard saved any change.</summary>
+    public bool SettingsModified => PreferencesCommitted || UiLanguageModified;
 
     public SetupWizardWindow(AppSettings settings)
     {
@@ -60,6 +69,8 @@ public partial class SetupWizardWindow : Window
                               ?? TranslateTargets.Normalize(_settings.TranslateTarget);
         var waitZh = WaitZhMinutesBox.SelectedValue as string
                      ?? NormalizeWaitZhMinutes(_settings.WaitForZhMinutes);
+        var thinkingMode = ExternalApiThinkingModeBox.SelectedValue as string
+                           ?? ExternalThinkingModes.Normalize(_settings.ExternalTranslateApiThinkingMode);
 
         _uiLangBoxSync = true;
         try
@@ -102,6 +113,28 @@ public partial class SetupWizardWindow : Window
         WaitZhMinutesBox.DisplayMemberPath = nameof(LabeledOption.Label);
         WaitZhMinutesBox.SelectedValuePath = nameof(LabeledOption.Value);
         SelectComboValue(WaitZhMinutesBox, waitZh, "1");
+
+        _populatingCombos = true;
+        try
+        {
+            ExternalApiThinkingModeBox.ItemsSource = new[]
+            {
+                new LabeledOption(Loc.Get("Settings.ExternalApi.ThinkingMode.Default"), ExternalThinkingModes.Default),
+                new LabeledOption(Loc.Get("Settings.ExternalApi.ThinkingMode.ThinkingDisabled"), ExternalThinkingModes.ThinkingDisabled),
+                new LabeledOption(Loc.Get("Settings.ExternalApi.ThinkingMode.ReasoningNone"), ExternalThinkingModes.ReasoningNone),
+                new LabeledOption(Loc.Get("Settings.ExternalApi.ThinkingMode.EnableThinkingFalse"), ExternalThinkingModes.EnableThinkingFalse),
+            };
+            ExternalApiThinkingModeBox.DisplayMemberPath = nameof(LabeledOption.Label);
+            ExternalApiThinkingModeBox.SelectedValuePath = nameof(LabeledOption.Value);
+            SelectComboValue(
+                ExternalApiThinkingModeBox,
+                ExternalThinkingModes.Normalize(thinkingMode),
+                ExternalThinkingModes.Default);
+        }
+        finally
+        {
+            _populatingCombos = false;
+        }
     }
 
     private static LabeledOption[] BuildUiLanguageOptions()
@@ -143,6 +176,18 @@ public partial class SetupWizardWindow : Window
         PlayImmediatelyBox.IsChecked = _settings.PlayImmediatelyOnOpen;
         WaitFirstZhBox.IsChecked = _settings.WaitForFirstZhBeforePlay;
         SelectComboValue(WaitZhMinutesBox, NormalizeWaitZhMinutes(_settings.WaitForZhMinutes), "1");
+        var ext = _settings.GetExternalTranslateConfig();
+        ExternalApiEnabledBox.IsChecked = ext.Enabled;
+        ExternalApiBaseUrlBox.Text = ext.BaseUrl;
+        ExternalApiModelBox.Text = ext.Model;
+        ExternalApiKeyBox.Password = ext.ApiKey;
+        ExternalApiHeadersBox.Text = ext.Headers;
+        SelectComboValue(
+            ExternalApiThinkingModeBox,
+            ExternalThinkingModes.Normalize(ext.ThinkingMode),
+            ExternalThinkingModes.Default);
+        ExternalApiValidationError.Visibility = Visibility.Collapsed;
+        ExternalApiTestStatusLabel.Text = "";
         ModelsPathBox.Text = _settings.ModelsPath;
         AdvancedLlmPathBox.Text = _settings.AdvancedLlmPath;
     }
@@ -157,6 +202,13 @@ public partial class SetupWizardWindow : Window
         _settings.TranslateEnabled = TranslateBox.IsChecked == true;
         _settings.TranslateTarget = TranslateTargetBox.SelectedValue as string
             ?? TranslateTargets.FromUiLanguage(_settings.UiLanguage);
+        _settings.SetExternalTranslateConfig(new ExternalTranslateConfig(
+            ExternalApiEnabledBox.IsChecked == true,
+            ExternalApiBaseUrlBox.Text.Trim(),
+            ExternalApiKeyBox.Password ?? "",
+            ExternalApiModelBox.Text.Trim(),
+            ExternalApiHeadersBox.Text ?? "",
+            ExternalThinkingModes.Normalize(ExternalApiThinkingModeBox.SelectedValue as string)));
         _settings.PlayImmediatelyOnOpen = PlayImmediatelyBox.IsChecked == true;
         _settings.WaitForFirstZhBeforePlay = WaitFirstZhBox.IsChecked == true;
         _settings.WaitForZhMinutes = ParseWaitZhMinutes(WaitZhMinutesBox.SelectedValue as string);
@@ -165,6 +217,7 @@ public partial class SetupWizardWindow : Window
         _settings.HfEndpoint = HfEndpoints.NormalizeOrDefault(_settings.HfEndpoint);
         PresetReadiness.InvalidateDiskProbe();
         _settings.Save();
+        PreferencesCommitted = true;
     }
 
     private void BrowseModelsPath_Click(object sender, RoutedEventArgs e)
@@ -203,12 +256,15 @@ public partial class SetupWizardWindow : Window
         PopulateCombos();
         RefreshNextButton();
         BackButton.Content = Loc.Get("Wizard.Back");
+        if (ExternalApiValidationError.Visibility == Visibility.Visible)
+            ExternalApiValidationError.Text = Loc.Get("Wizard.ExternalApi.IncompleteHint");
         if (_step == 1)
             RefreshInstallUi();
         else if (_step == 2)
             RefreshDoneSummary();
 
         _settings.Save();
+        UiLanguageModified = true;
     }
 
     private void ShowStep(int step)
@@ -318,6 +374,13 @@ public partial class SetupWizardWindow : Window
             InstallBlockHint.Text = Loc.Get("Wizard.Mpv.NoScript");
             InstallBlockHint.Visibility = Visibility.Visible;
         }
+        else if (_settings.TranslateEnabled
+                 && _settings.ExternalTranslateApiEnabled
+                 && !TranslateClient.IsExternalApiConfigured(_settings))
+        {
+            InstallBlockHint.Text = Loc.Get("Wizard.ExternalApi.IncompleteHint");
+            InstallBlockHint.Visibility = Visibility.Visible;
+        }
         else if (need && !_busy)
         {
             InstallBlockHint.Text = Loc.Get("Wizard.Install.BlockHint");
@@ -349,9 +412,19 @@ public partial class SetupWizardWindow : Window
         {
             if (_settings.ExternalTranslateApiEnabled)
             {
-                lines.Add(Loc.Get(TranslateClient.IsExternalApiConfigured(_settings)
-                    ? "Wizard.Install.MtExternalReady"
-                    : "Wizard.Install.MtExternalIncomplete"));
+                var ext = _settings.GetExternalTranslateConfig();
+                if (TranslateClient.IsExternalApiConfigured(ext))
+                {
+                    var endpoint = FormatRedactedEndpoint(ext.BaseUrl);
+                    var model = ext.Model.Trim();
+                    lines.Add(string.IsNullOrEmpty(endpoint)
+                        ? Loc.Get("Wizard.Install.MtExternalReady")
+                        : Loc.Format("Wizard.Done.MtExternalOk", model, endpoint));
+                }
+                else
+                {
+                    lines.Add(Loc.Get("Wizard.Install.MtExternalIncomplete"));
+                }
             }
             else
             {
@@ -382,6 +455,19 @@ public partial class SetupWizardWindow : Window
         var autoPlay = AutoPlayBox.IsChecked != false;
 
         TranslateTargetPanel.IsEnabled = translateOn;
+        ExternalApiEnabledBox.IsEnabled = translateOn;
+        var extOn = translateOn && ExternalApiEnabledBox.IsChecked == true;
+        ExternalApiPanel.Visibility = extOn ? Visibility.Visible : Visibility.Collapsed;
+        if (!extOn)
+        {
+            CancelExternalApiTest();
+            ExternalApiValidationError.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            TestExternalApiButton.IsEnabled = _testCts is null;
+        }
+
         MtStatusLine.Visibility = Visibility.Visible;
 
         var waitDepsOk = translateOn && autoPreview && autoPlay;
@@ -390,6 +476,105 @@ public partial class SetupWizardWindow : Window
         WaitZhMinutesPanel.IsEnabled = waitDepsOk
                                        && PlayImmediatelyBox.IsChecked != true
                                        && WaitFirstZhBox.IsChecked == true;
+    }
+
+    private void ExternalApiInput_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || _populatingCombos) return;
+        if (_testCts is not null)
+            CancelExternalApiTest();
+        if (ExternalApiValidationError.Visibility == Visibility.Visible)
+            ExternalApiValidationError.Visibility = Visibility.Collapsed;
+        if (!string.IsNullOrEmpty(ExternalApiTestStatusLabel.Text))
+            ExternalApiTestStatusLabel.Text = "";
+    }
+
+    private void CancelExternalApiTest()
+    {
+        var cts = _testCts;
+        _testCts = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { /* ignore */ }
+        }
+
+        if (TestExternalApiButton is not null)
+            TestExternalApiButton.IsEnabled = TranslateBox.IsChecked == true && ExternalApiEnabledBox.IsChecked == true;
+    }
+
+    private async void TestExternalApi_Click(object sender, RoutedEventArgs e)
+    {
+        if (TranslateBox.IsChecked != true || ExternalApiEnabledBox.IsChecked != true)
+            return;
+        if (_testCts is not null)
+            return;
+
+        var baseUrl = (ExternalApiBaseUrlBox.Text ?? "").Trim();
+        var model = (ExternalApiModelBox.Text ?? "").Trim();
+        var apiKey = ExternalApiKeyBox.Password ?? "";
+        var customHeaders = ExternalApiHeadersBox.Text ?? "";
+        var thinkingMode = ExternalThinkingModes.Normalize(
+            ExternalApiThinkingModeBox.SelectedValue as string);
+
+        if (!TranslateClient.TryBuildEndpoints(baseUrl, out _, out _) || string.IsNullOrWhiteSpace(model))
+        {
+            ExternalApiTestStatusLabel.Text = Loc.Get("Settings.ExternalApi.NotConfigured");
+            return;
+        }
+
+        ExternalApiValidationError.Visibility = Visibility.Collapsed;
+        var cts = new CancellationTokenSource();
+        _testCts = cts;
+        TestExternalApiButton.IsEnabled = false;
+        ExternalApiTestStatusLabel.Text = Loc.Get("Settings.ExternalApi.Testing");
+
+        try
+        {
+            using var client = new TranslateClient(
+                baseUrl,
+                model,
+                apiKey,
+                isExternal: true,
+                customHeaders: customHeaders,
+                thinkingMode: thinkingMode);
+            var result = await client.TestConnectionAsync(cts.Token).ConfigureAwait(true);
+            if (!ReferenceEquals(_testCts, cts))
+                return;
+
+            ExternalApiTestStatusLabel.Text = result.Success
+                ? Loc.Format("Settings.ExternalApi.TestOk", result.ElapsedMs, result.Preview ?? "")
+                : Loc.Format("Settings.ExternalApi.TestFail", result.Message);
+        }
+        catch (OperationCanceledException)
+        {
+            // window closing, step changed, or external API unchecked
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(_testCts, cts))
+                ExternalApiTestStatusLabel.Text = Loc.Format("Settings.ExternalApi.TestFail", ex.Message);
+        }
+        finally
+        {
+            if (ReferenceEquals(_testCts, cts))
+            {
+                _testCts = null;
+                TestExternalApiButton.IsEnabled = TranslateBox.IsChecked == true && ExternalApiEnabledBox.IsChecked == true;
+            }
+
+            cts.Dispose();
+        }
+    }
+
+    private static string FormatRedactedEndpoint(string? baseUrl)
+    {
+        if (string.IsNullOrWhiteSpace(baseUrl))
+            return "";
+        if (!Uri.TryCreate(baseUrl.Trim(), UriKind.Absolute, out var uri))
+            return "";
+        return uri.IsDefaultPort
+            ? $"{uri.Scheme}://{uri.Host}"
+            : $"{uri.Scheme}://{uri.Host}:{uri.Port}";
     }
 
     private void Pref_Changed(object sender, RoutedEventArgs e)
@@ -534,6 +719,25 @@ public partial class SetupWizardWindow : Window
 
         if (_step == 0)
         {
+            if (TranslateBox.IsChecked == true && ExternalApiEnabledBox.IsChecked == true)
+            {
+                var candidate = new ExternalTranslateConfig(
+                    Enabled: true,
+                    BaseUrl: ExternalApiBaseUrlBox.Text.Trim(),
+                    ApiKey: ExternalApiKeyBox.Password ?? "",
+                    Model: ExternalApiModelBox.Text.Trim(),
+                    Headers: ExternalApiHeadersBox.Text ?? "",
+                    ThinkingMode: ExternalThinkingModes.Normalize(ExternalApiThinkingModeBox.SelectedValue as string));
+                if (!TranslateClient.IsExternalApiConfigured(candidate))
+                {
+                    ExternalApiValidationError.Text = Loc.Get("Wizard.ExternalApi.IncompleteHint");
+                    ExternalApiValidationError.Visibility = Visibility.Visible;
+                    return;
+                }
+            }
+
+            ExternalApiValidationError.Visibility = Visibility.Collapsed;
+            CancelExternalApiTest();
             ApplyPreferencesToSettings();
             ShowStep(1);
             return;
@@ -567,7 +771,10 @@ public partial class SetupWizardWindow : Window
             return;
 
         if (success)
+        {
             SetupWizard.MarkComplete(_settings);
+            PreferencesCommitted = true;
+        }
         _completed = success;
         DialogResult = success;
         _allowClose = true;
@@ -576,6 +783,7 @@ public partial class SetupWizardWindow : Window
 
     private async void SetupWizardWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
+        CancelExternalApiTest();
         if (_allowClose) return;
 
         if (_busy)

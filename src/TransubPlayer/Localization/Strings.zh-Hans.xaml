@@ -1275,7 +1275,16 @@ EN/原文/双语 1/2/3（译文语言=English 时）· 显隐字幕 V/0 · 同�
     <sys:String x:Key="Str.Settings.ExternalApi.Headers">自定义 HTTP 请求头（可选）</sys:String>
     <sys:String x:Key="Str.Settings.ExternalApi.HeadersHint">可留空。每行一个 Header-Name: Value（也支持 JSON 对象），如 User-Agent: opencode/1.0 或 X-Custom-Header: value。</sys:String>
     <sys:String x:Key="Str.Settings.ExternalApi.LocalInstallSkipped">已启用外部翻译 API，无需下载或安装本机翻译模型。</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.TranslateOffHint">提示：「实时翻译」总开关当前未开启，外部翻译 API 暂不会生效。请到「常规」页勾选「开启实时翻译」。</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingMode">思考控制（可选）</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingModeHint">若使用 DeepSeek V4/V4.1、Qwen3 等思考模型出现译文为空或超时，可按接口规范选择关闭思考模式。</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingMode.Default">默认（不传参数）</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingMode.ThinkingDisabled">关闭思考（DeepSeek: thinking=disabled）</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingMode.ReasoningNone">关闭思考（OpenAI: reasoning_effort=none）</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingMode.EnableThinkingFalse">关闭思考（Qwen/GLM: enable_thinking=false）</sys:String>
     <sys:String x:Key="Str.Wizard.Install.MtExternalReady">翻译：使用外部 API（已就绪）</sys:String>
     <sys:String x:Key="Str.Wizard.Install.MtExternalIncomplete">翻译：使用外部 API（待在设置 → 高级中填写地址与模型）</sys:String>
+    <sys:String x:Key="Str.Wizard.ExternalApi.IncompleteHint">请填写有效的 API Base URL（http:// 或 https://）和模型名称，或取消勾选「使用外部 OpenAI 兼容 API」。</sys:String>
+    <sys:String x:Key="Str.Wizard.Done.MtExternalOk">翻译：使用外部 API（模型：{0}，端点：{1}）</sys:String>
 
 </ResourceDictionary>

@@ -30,7 +30,10 @@ public partial class SettingsWindow : Window
     private readonly AppSettings _settings;
     /// <summary>Snapshot produced by SetupWizardWindow; committed to <see cref="_owner"/> only after SettingsWindow closes.</summary>
     private AppSettings? _pendingWizardSnapshot;
+    private bool _pendingWizardIncludePreferences;
+    private bool _pendingWizardIncludeExternalApi;
     private bool _busy;
+    private bool _loadingSettings;
     private bool _syncingSubUi;
     private bool _uiLangBoxSync;
     /// <summary>UI lang used to soft-sync TranslateTarget when user still follows the UI default.</summary>
@@ -141,6 +144,16 @@ public partial class SettingsWindow : Window
         };
         AsrModelBox.DisplayMemberPath = nameof(LabeledOption.Label);
         AsrModelBox.SelectedValuePath = nameof(LabeledOption.Value);
+
+        ExternalTranslateThinkingModeBox.ItemsSource = new[]
+        {
+            new LabeledOption(Loc.Get("Settings.ExternalApi.ThinkingMode.Default"), ExternalThinkingModes.Default),
+            new LabeledOption(Loc.Get("Settings.ExternalApi.ThinkingMode.ThinkingDisabled"), ExternalThinkingModes.ThinkingDisabled),
+            new LabeledOption(Loc.Get("Settings.ExternalApi.ThinkingMode.ReasoningNone"), ExternalThinkingModes.ReasoningNone),
+            new LabeledOption(Loc.Get("Settings.ExternalApi.ThinkingMode.EnableThinkingFalse"), ExternalThinkingModes.EnableThinkingFalse),
+        };
+        ExternalTranslateThinkingModeBox.DisplayMemberPath = nameof(LabeledOption.Label);
+        ExternalTranslateThinkingModeBox.SelectedValuePath = nameof(LabeledOption.Value);
     }
 
     private static LabeledOption[] BuildTranslateTargetOptions() =>
@@ -166,7 +179,10 @@ public partial class SettingsWindow : Window
 
     private void LoadFromSettings()
     {
-        var uiLang = string.IsNullOrWhiteSpace(_settings.UiLanguage) ? UiLanguages.Auto : _settings.UiLanguage.Trim();
+        _loadingSettings = true;
+        try
+        {
+            var uiLang = string.IsNullOrWhiteSpace(_settings.UiLanguage) ? UiLanguages.Auto : _settings.UiLanguage.Trim();
         if (!UiLanguages.IsKnownTag(uiLang))
             uiLang = UiLanguages.Auto;
         SelectComboValue(UiLanguageBox, uiLang, UiLanguages.Auto);
@@ -248,6 +264,10 @@ public partial class SettingsWindow : Window
         ExternalTranslateModelBox.Text = _settings.ExternalTranslateApiModel ?? "";
         ExternalTranslateApiKeyBox.Password = _settings.ExternalTranslateApiKey ?? "";
         ExternalTranslateHeadersBox.Text = _settings.ExternalTranslateApiHeaders ?? "";
+        SelectComboValue(
+            ExternalTranslateThinkingModeBox,
+            ExternalThinkingModes.Normalize(_settings.ExternalTranslateApiThinkingMode),
+            ExternalThinkingModes.Default);
         RefreshExternalTranslateUi();
         PopulateAsrBackendBox();
         SelectComboValue(AsrBackendBox, AsrBackends.Normalize(_settings.AsrBackend), AsrBackends.Auto);
@@ -268,6 +288,11 @@ public partial class SettingsWindow : Window
         LanSharePortBox.Text = (_settings.LanSharePort is > 0 and < 65536 ? _settings.LanSharePort : 8765).ToString(CultureInfo.InvariantCulture);
         RefreshLanRootsList();
         UpdateSubPreview();
+        }
+        finally
+        {
+            _loadingSettings = false;
+        }
     }
 
     private void RefreshLanRootsList()
@@ -466,6 +491,9 @@ public partial class SettingsWindow : Window
             _settings.ExternalTranslateApiKey = ExternalTranslateApiKeyBox.Password ?? "";
         if (ExternalTranslateHeadersBox is not null)
             _settings.ExternalTranslateApiHeaders = ExternalTranslateHeadersBox.Text ?? "";
+        if (ExternalTranslateThinkingModeBox is not null)
+            _settings.ExternalTranslateApiThinkingMode = ExternalThinkingModes.Normalize(
+                ExternalTranslateThinkingModeBox.SelectedValue as string);
     }
 
     private void SnapshotAll()
@@ -1182,6 +1210,8 @@ public partial class SettingsWindow : Window
 
         if (PrefetchPlaylistBox is not null)
             PrefetchPlaylistBox.IsEnabled = autoPreview;
+
+        RefreshExternalTranslateUi();
     }
 
     private void UiLanguageBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1371,18 +1401,58 @@ public partial class SettingsWindow : Window
         SnapshotEngineFields();
         var draftExt = _settings.GetExternalTranslateConfig();
         var wizardSettings = (_pendingWizardSnapshot ?? _owner).Clone();
+        var beforeWizardExt = wizardSettings.GetExternalTranslateConfig();
 
-        SetupWizardWindow.Show(this, wizardSettings);
+        var win = new SetupWizardWindow(wizardSettings) { Owner = this };
+        win.ShowDialog();
+        if (!win.SettingsModified)
+            return;
 
-        _pendingWizardSnapshot = wizardSettings;
-        CopyWizardOwnedFields(wizardSettings, _settings);
-        _settings.SetExternalTranslateConfig(draftExt);
-        WizardAppliedChanges = true;
-        LoadFromSettings();
-        LoadAssociationState();
-        RefreshDependencyGates();
-        RefreshStatus();
-        RefreshModelsTab();
+        if (win.PreferencesCommitted)
+        {
+            var afterWizardExt = wizardSettings.GetExternalTranslateConfig();
+            var wizardChangedExt = !AreExternalConfigsNormalizedEqual(beforeWizardExt, afterWizardExt);
+
+            _pendingWizardSnapshot = wizardSettings;
+            _pendingWizardIncludePreferences = true;
+            if (wizardChangedExt)
+                _pendingWizardIncludeExternalApi = true;
+
+            CopyWizardOwnedFields(wizardSettings, _settings);
+            _settings.SetExternalTranslateConfig(wizardChangedExt ? afterWizardExt : draftExt);
+            WizardAppliedChanges = true;
+            LoadFromSettings();
+            LoadAssociationState();
+            RefreshDependencyGates();
+            RefreshStatus();
+            RefreshModelsTab();
+            return;
+        }
+
+        if (win.UiLanguageModified)
+        {
+            if (_pendingWizardSnapshot is not null)
+                _pendingWizardSnapshot.UiLanguage = wizardSettings.UiLanguage;
+            else
+                _pendingWizardSnapshot = wizardSettings;
+
+            _settings.UiLanguage = wizardSettings.UiLanguage;
+            WizardAppliedChanges = true;
+
+            var uiLang = string.IsNullOrWhiteSpace(_settings.UiLanguage) ? UiLanguages.Auto : _settings.UiLanguage.Trim();
+            if (!UiLanguages.IsKnownTag(uiLang))
+                uiLang = UiLanguages.Auto;
+            _uiLangBoxSync = true;
+            try
+            {
+                SelectComboValue(UiLanguageBox, uiLang, UiLanguages.Auto);
+                _uiLangSyncAnchor = uiLang;
+            }
+            finally
+            {
+                _uiLangBoxSync = false;
+            }
+        }
     }
 
     /// <summary>
@@ -1393,9 +1463,32 @@ public partial class SettingsWindow : Window
     {
         if (_pendingWizardSnapshot is null)
             return;
-        CopyWizardOwnedFields(_pendingWizardSnapshot, _owner);
+        if (_pendingWizardIncludePreferences)
+        {
+            CopyWizardOwnedFields(_pendingWizardSnapshot, _owner);
+            if (_pendingWizardIncludeExternalApi)
+                _owner.SetExternalTranslateConfig(_pendingWizardSnapshot.GetExternalTranslateConfig());
+        }
+        else
+        {
+            _owner.UiLanguage = _pendingWizardSnapshot.UiLanguage;
+        }
+
         _pendingWizardSnapshot = null;
+        _pendingWizardIncludePreferences = false;
+        _pendingWizardIncludeExternalApi = false;
     }
+
+    private static bool AreExternalConfigsNormalizedEqual(ExternalTranslateConfig a, ExternalTranslateConfig b)
+        => a.Enabled == b.Enabled
+           && string.Equals(a.BaseUrl.Trim(), b.BaseUrl.Trim(), StringComparison.Ordinal)
+           && string.Equals(a.ApiKey, b.ApiKey, StringComparison.Ordinal)
+           && string.Equals(a.Model.Trim(), b.Model.Trim(), StringComparison.Ordinal)
+           && string.Equals(a.Headers, b.Headers, StringComparison.Ordinal)
+           && string.Equals(
+               ExternalThinkingModes.Normalize(a.ThinkingMode),
+               ExternalThinkingModes.Normalize(b.ThinkingMode),
+               StringComparison.Ordinal);
 
     private static void CopyWizardOwnedFields(AppSettings src, AppSettings dst)
     {
@@ -1553,16 +1646,61 @@ public partial class SettingsWindow : Window
 
     private void ExternalTranslateApiBox_Changed(object sender, RoutedEventArgs e)
     {
+        if (IsLoaded && !_loadingSettings)
+        {
+            if (ExternalTranslateApiEnabledBox?.IsChecked == true)
+            {
+                if (TranslateBox is not null && TranslateBox.IsChecked != true)
+                    TranslateBox.IsChecked = true;
+            }
+            else
+            {
+                if (_externalApiTestCts is not null)
+                    CancelExternalTranslateTest();
+                if (ExternalTranslateTestStatusLabel is not null && !string.IsNullOrEmpty(ExternalTranslateTestStatusLabel.Text))
+                    ExternalTranslateTestStatusLabel.Text = "";
+            }
+        }
+
         RefreshExternalTranslateUi();
-        if (!IsLoaded) return;
+        if (!IsLoaded || _loadingSettings) return;
+        RefreshDependencyGates();
         RefreshStatus();
         RefreshModelsTab();
+    }
+
+    private void ExternalTranslateInput_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || _loadingSettings) return;
+        if (_externalApiTestCts is not null)
+            CancelExternalTranslateTest();
+        if (ExternalTranslateTestStatusLabel is not null && !string.IsNullOrEmpty(ExternalTranslateTestStatusLabel.Text))
+            ExternalTranslateTestStatusLabel.Text = "";
+    }
+
+    private void CancelExternalTranslateTest()
+    {
+        var cts = _externalApiTestCts;
+        _externalApiTestCts = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { /* ignore */ }
+        }
+
+        RefreshExternalTranslateUi();
     }
 
     private void RefreshExternalTranslateUi()
     {
         var enabled = ExternalTranslateApiEnabledBox?.IsChecked == true;
         var testing = _externalApiTestCts is not null;
+        if (ExternalTranslateDisabledHint is not null)
+        {
+            ExternalTranslateDisabledHint.Visibility =
+                enabled && TranslateBox?.IsChecked != true
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+        }
         if (ExternalTranslateBaseUrlBox is not null)
             ExternalTranslateBaseUrlBox.IsEnabled = enabled;
         if (ExternalTranslateModelBox is not null)
@@ -1571,6 +1709,8 @@ public partial class SettingsWindow : Window
             ExternalTranslateApiKeyBox.IsEnabled = enabled;
         if (ExternalTranslateHeadersBox is not null)
             ExternalTranslateHeadersBox.IsEnabled = enabled;
+        if (ExternalTranslateThinkingModeBox is not null)
+            ExternalTranslateThinkingModeBox.IsEnabled = enabled;
         if (TestExternalTranslateButton is not null)
             TestExternalTranslateButton.IsEnabled = enabled && !testing;
         if (InstallLlamaButton is not null)
@@ -1592,6 +1732,8 @@ public partial class SettingsWindow : Window
         var model = (ExternalTranslateModelBox?.Text ?? "").Trim();
         var apiKey = ExternalTranslateApiKeyBox?.Password ?? "";
         var customHeaders = ExternalTranslateHeadersBox?.Text ?? "";
+        var thinkingMode = ExternalThinkingModes.Normalize(
+            ExternalTranslateThinkingModeBox?.SelectedValue as string);
 
         if (!TranslateClient.TryBuildEndpoints(baseUrl, out _, out _) || string.IsNullOrWhiteSpace(model))
         {
@@ -1609,7 +1751,13 @@ public partial class SettingsWindow : Window
 
         try
         {
-            using var client = new TranslateClient(baseUrl, model, apiKey, isExternal: true, customHeaders: customHeaders);
+            using var client = new TranslateClient(
+                baseUrl,
+                model,
+                apiKey,
+                isExternal: true,
+                customHeaders: customHeaders,
+                thinkingMode: thinkingMode);
             var result = await client.TestConnectionAsync(cts.Token).ConfigureAwait(true);
             if (!ReferenceEquals(_externalApiTestCts, cts))
                 return;

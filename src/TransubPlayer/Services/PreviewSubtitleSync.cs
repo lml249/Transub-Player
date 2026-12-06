@@ -528,10 +528,11 @@ internal sealed class PreviewSubtitleSync : IDisposable
         }
         var mtCts = _mtCts;
         var mtCt = mtCts.Token;
+        var batchSize = _settings.GetExternalTranslateConfig().Enabled ? 20 : 8;
         List<Cue> pending;
         lock (_cueLock)
         {
-            pending = SelectPendingForMt(batchSize: 8);
+            pending = SelectPendingForMt(batchSize: batchSize);
         }
 
         if (pending.Count == 0)
@@ -603,7 +604,13 @@ internal sealed class PreviewSubtitleSync : IDisposable
                 _onExternalTranslateSucceeded?.Invoke();
             var map = TranslateClient.ParseNumbered(raw, pending.Count);
             if (map.Count == 0)
-                _log("翻译模型返回无法解析：" + raw.Replace('\n', ' ')[..Math.Min(180, raw.Length)]);
+            {
+                var diag = extCfg.Enabled
+                    ? "外部翻译 API 返回内容无法解析为译文，请检查模型配置或思考模式设置"
+                    : "翻译模型返回无法解析：" + raw.Replace('\n', ' ')[..Math.Min(180, raw.Length)];
+                _log(diag);
+                PlayerLog.WriteEngine(diag);
+            }
             var applied = 0;
             lock (_cueLock)
             {
@@ -676,6 +683,7 @@ internal sealed class PreviewSubtitleSync : IDisposable
         {
             if (_disposed) return;
             _log(ex.Message);
+            PlayerLog.WriteEngine(ex.Message);
             var tripped = activeExtCfg is not null
                 && activeExtCfg.Enabled
                 && (_onExternalTranslateFailed?.Invoke(batchEpoch, requestExtVersion, activeExtCfg, ex.IsFatal) ?? false);

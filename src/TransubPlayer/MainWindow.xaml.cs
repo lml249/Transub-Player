@@ -594,6 +594,7 @@ public partial class MainWindow : Window
         var prevExternalApiKey = _settings.ExternalTranslateApiKey;
         var prevExternalApiModel = _settings.ExternalTranslateApiModel;
         var prevExternalApiHeaders = _settings.ExternalTranslateApiHeaders;
+        var prevExternalApiThinkingMode = _settings.ExternalTranslateApiThinkingMode;
 
         var win = new SettingsWindow(_settings, selectedTab) { Owner = this };
         var accepted = win.ShowDialog() == true;
@@ -620,7 +621,8 @@ public partial class MainWindow : Window
             prevExternalApiBaseUrl,
             prevExternalApiKey,
             prevExternalApiModel,
-            prevExternalApiHeaders);
+            prevExternalApiHeaders,
+            prevExternalApiThinkingMode);
     }
 
     private async Task ApplySettingsSideEffectsSafeAsync(
@@ -637,7 +639,8 @@ public partial class MainWindow : Window
         string? prevExternalApiBaseUrl = null,
         string? prevExternalApiKey = null,
         string? prevExternalApiModel = null,
-        string? prevExternalApiHeaders = null)
+        string? prevExternalApiHeaders = null,
+        string? prevExternalApiThinkingMode = null)
     {
         if (_preview is null) return;
         try
@@ -656,7 +659,8 @@ public partial class MainWindow : Window
                 prevExternalApiBaseUrl,
                 prevExternalApiKey,
                 prevExternalApiModel,
-                prevExternalApiHeaders).ConfigureAwait(false);
+                prevExternalApiHeaders,
+                prevExternalApiThinkingMode).ConfigureAwait(false);
             await Dispatcher.InvokeAsync(() =>
             {
                 if (_preview is null) return;

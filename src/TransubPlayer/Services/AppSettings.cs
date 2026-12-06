@@ -5,12 +5,33 @@ using TransubPlayer.Localization;
 
 namespace TransubPlayer.Services;
 
+internal static class ExternalThinkingModes
+{
+    public const string Default = "default";
+    public const string ThinkingDisabled = "thinking-disabled";
+    public const string ReasoningNone = "reasoning-none";
+    public const string EnableThinkingFalse = "enable-thinking-false";
+
+    public static string Normalize(string? raw)
+    {
+        var key = (raw ?? "").Trim().ToLowerInvariant();
+        return key switch
+        {
+            ThinkingDisabled => ThinkingDisabled,
+            ReasoningNone => ReasoningNone,
+            EnableThinkingFalse => EnableThinkingFalse,
+            _ => Default,
+        };
+    }
+}
+
 internal sealed record ExternalTranslateConfig(
     bool Enabled,
     string BaseUrl,
     string ApiKey,
     string Model,
-    string Headers)
+    string Headers,
+    string ThinkingMode = ExternalThinkingModes.Default)
 {
     /// <summary>
     /// True only when toggling enabled state, or when external mode is active and any connection field changed.
@@ -29,14 +50,18 @@ internal sealed record ExternalTranslateConfig(
                    StringComparison.Ordinal)
                || !string.Equals(prev.ApiKey, cur.ApiKey, StringComparison.Ordinal)
                || !string.Equals(prev.Model.Trim(), cur.Model.Trim(), StringComparison.Ordinal)
-               || !string.Equals(prev.Headers, cur.Headers, StringComparison.Ordinal);
+               || !string.Equals(prev.Headers, cur.Headers, StringComparison.Ordinal)
+               || !string.Equals(
+                   ExternalThinkingModes.Normalize(prev.ThinkingMode),
+                   ExternalThinkingModes.Normalize(cur.ThinkingMode),
+                   StringComparison.Ordinal);
     }
 }
 
 public sealed class AppSettings
 {
     private readonly object _externalTranslateGate = new();
-    private volatile ExternalTranslateConfig _externalTranslateConfig = new(false, "", "", "", "");
+    private volatile ExternalTranslateConfig _externalTranslateConfig = new(false, "", "", "", "", ExternalThinkingModes.Default);
     private long _externalTranslateVersion;
 
     /// <summary>Monotonically increases whenever an effective external translation config change occurs.</summary>
@@ -162,6 +187,22 @@ public sealed class AppSettings
             }
         }
     }
+    /// <summary>Optional thinking control for external reasoning models: default | thinking-disabled | reasoning-none | enable-thinking-false.</summary>
+    public string ExternalTranslateApiThinkingMode
+    {
+        get => _externalTranslateConfig.ThinkingMode;
+        set
+        {
+            lock (_externalTranslateGate)
+            {
+                var prev = _externalTranslateConfig;
+                var next = prev with { ThinkingMode = ExternalThinkingModes.Normalize(value) };
+                _externalTranslateConfig = next;
+                if (ExternalTranslateConfig.HasEffectiveChange(prev, next))
+                    Interlocked.Increment(ref _externalTranslateVersion);
+            }
+        }
+    }
 
     /// <summary>Return an atomic, immutable snapshot of all external translation API fields.</summary>
     internal ExternalTranslateConfig GetExternalTranslateConfig() => _externalTranslateConfig;
@@ -172,14 +213,16 @@ public sealed class AppSettings
         string? baseUrl,
         string? apiKey,
         string? model,
-        string? headers)
+        string? headers,
+        string? thinkingMode = null)
     {
         var next = new ExternalTranslateConfig(
             enabled,
             baseUrl ?? "",
             apiKey ?? "",
             model ?? "",
-            headers ?? "");
+            headers ?? "",
+            ExternalThinkingModes.Normalize(thinkingMode));
         lock (_externalTranslateGate)
         {
             var prev = _externalTranslateConfig;
@@ -192,7 +235,13 @@ public sealed class AppSettings
     internal void SetExternalTranslateConfig(ExternalTranslateConfig config)
     {
         if (config is null) return;
-        SetExternalTranslateConfig(config.Enabled, config.BaseUrl, config.ApiKey, config.Model, config.Headers);
+        SetExternalTranslateConfig(
+            config.Enabled,
+            config.BaseUrl,
+            config.ApiKey,
+            config.Model,
+            config.Headers,
+            config.ThinkingMode);
     }
 
     public bool AutoStartPreview { get; set; } = true;
@@ -507,7 +556,8 @@ public sealed class AppSettings
             copy.ExternalTranslateApiBaseUrl,
             copy.ExternalTranslateApiKey,
             copy.ExternalTranslateApiModel,
-            copy.ExternalTranslateApiHeaders);
+            copy.ExternalTranslateApiHeaders,
+            copy.ExternalTranslateApiThinkingMode);
         AutoStartPreview = copy.AutoStartPreview;
         WaitForFirstZhBeforePlay = copy.WaitForFirstZhBeforePlay;
         PlayImmediatelyOnOpen = copy.PlayImmediatelyOnOpen;
@@ -636,7 +686,8 @@ public sealed class AppSettings
                 settings.ExternalTranslateApiBaseUrl,
                 settings.ExternalTranslateApiKey,
                 settings.ExternalTranslateApiModel,
-                settings.ExternalTranslateApiHeaders);
+                settings.ExternalTranslateApiHeaders,
+                settings.ExternalTranslateApiThinkingMode);
             if (!root.TryGetProperty("translateTarget", out _))
                 settings.TranslateTarget = TranslateTargets.FromUiLanguage(settings.UiLanguage);
             else

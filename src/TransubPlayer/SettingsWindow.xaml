@@ -947,25 +947,39 @@
                                               Margin="0,4,0,10"
                                               Checked="ExternalTranslateApiBox_Changed"
                                               Unchecked="ExternalTranslateApiBox_Changed"/>
+                                    <TextBlock x:Name="ExternalTranslateDisabledHint"
+                                               Text="{loc:Loc Settings.ExternalApi.TranslateOffHint}"
+                                               Foreground="{StaticResource DangerBrush}"
+                                               FontSize="13"
+                                               TextWrapping="Wrap"
+                                               Margin="0,0,0,10"
+                                               Visibility="Collapsed"/>
                                     <UniformGrid Columns="2">
                                         <StackPanel Style="{StaticResource FieldCell}">
                                             <TextBlock Style="{StaticResource FieldLabel}" Text="{loc:Loc Settings.ExternalApi.BaseUrl}"/>
-                                            <TextBox x:Name="ExternalTranslateBaseUrlBox"/>
+                                            <TextBox x:Name="ExternalTranslateBaseUrlBox" TextChanged="ExternalTranslateInput_Changed"/>
                                         </StackPanel>
                                         <StackPanel Style="{StaticResource FieldCell}">
                                             <TextBlock Style="{StaticResource FieldLabel}" Text="{loc:Loc Settings.ExternalApi.Model}"/>
-                                            <TextBox x:Name="ExternalTranslateModelBox"/>
+                                            <TextBox x:Name="ExternalTranslateModelBox" TextChanged="ExternalTranslateInput_Changed"/>
                                         </StackPanel>
                                     </UniformGrid>
                                     <StackPanel Style="{StaticResource FieldCell}" MaxWidth="420" HorizontalAlignment="Left">
                                         <TextBlock Style="{StaticResource FieldLabel}" Text="{loc:Loc Settings.ExternalApi.ApiKey}"/>
                                         <PasswordBox x:Name="ExternalTranslateApiKeyBox" Height="{StaticResource FieldHeight}"
-                                                     Padding="{StaticResource FieldPadding}" VerticalContentAlignment="Center"/>
+                                                     Padding="{StaticResource FieldPadding}" VerticalContentAlignment="Center"
+                                                     PasswordChanged="ExternalTranslateInput_Changed"/>
                                     </StackPanel>
                                     <TextBlock Style="{StaticResource Hint}" Text="{loc:Loc Settings.ExternalApi.EndpointHint}" Margin="0,0,0,8"/>
+                                    <StackPanel Style="{StaticResource FieldCell}" MaxWidth="420" HorizontalAlignment="Left">
+                                        <TextBlock Style="{StaticResource FieldLabel}" Text="{loc:Loc Settings.ExternalApi.ThinkingMode}"/>
+                                        <ComboBox x:Name="ExternalTranslateThinkingModeBox" SelectionChanged="ExternalTranslateInput_Changed"/>
+                                        <TextBlock Style="{StaticResource Hint}" Text="{loc:Loc Settings.ExternalApi.ThinkingModeHint}" Margin="0,4,0,0"/>
+                                    </StackPanel>
                                     <StackPanel Style="{StaticResource FieldCell}">
                                         <TextBlock Style="{StaticResource FieldLabel}" Text="{loc:Loc Settings.ExternalApi.Headers}"/>
                                         <TextBox x:Name="ExternalTranslateHeadersBox"
+                                                 TextChanged="ExternalTranslateInput_Changed"
                                                  AcceptsReturn="True"
                                                  TextWrapping="Wrap"
                                                  MinHeight="64"

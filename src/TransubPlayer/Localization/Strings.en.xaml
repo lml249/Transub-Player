@@ -1275,7 +1275,16 @@ loop/reset speed [ / ] · fullscreen F/F11/Enter · top T · help F1</sys:String
     <sys:String x:Key="Str.Settings.ExternalApi.Headers">Custom HTTP Headers (optional)</sys:String>
     <sys:String x:Key="Str.Settings.ExternalApi.HeadersHint">Leave empty if not needed. One Header-Name: Value per line (JSON object also supported), e.g. User-Agent: opencode/1.0.</sys:String>
     <sys:String x:Key="Str.Settings.ExternalApi.LocalInstallSkipped">External translation API is enabled; downloading or installing local translation models is not required.</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.TranslateOffHint">Note: "Enable real-time translation" is currently off, so the external translation API will not take effect. Enable it under General.</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingMode">Thinking control (optional)</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingModeHint">If a reasoning model (e.g. DeepSeek V4/V4.1, Qwen3) returns empty text or times out, choose the matching option to disable thinking.</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingMode.Default">Default (no extra parameter)</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingMode.ThinkingDisabled">Disable thinking (DeepSeek: thinking=disabled)</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingMode.ReasoningNone">Disable thinking (OpenAI: reasoning_effort=none)</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingMode.EnableThinkingFalse">Disable thinking (Qwen/GLM: enable_thinking=false)</sys:String>
     <sys:String x:Key="Str.Wizard.Install.MtExternalReady">Translation: External API (ready)</sys:String>
     <sys:String x:Key="Str.Wizard.Install.MtExternalIncomplete">Translation: External API (configure URL and model under Settings → Advanced)</sys:String>
+    <sys:String x:Key="Str.Wizard.ExternalApi.IncompleteHint">Enter a valid API Base URL (http:// or https://) and model name, or uncheck "Use external OpenAI-compatible API".</sys:String>
+    <sys:String x:Key="Str.Wizard.Done.MtExternalOk">Translation: External API (model: {0}, endpoint: {1})</sys:String>
 
 </ResourceDictionary>

@@ -656,6 +656,7 @@ internal sealed class LanWatchSession : IDisposable
         try
         {
             if (!WantsMt()) return;
+            var batchSize = _settings.GetExternalTranslateConfig().Enabled ? 20 : 8;
             List<Cue> work;
             string batchTarget;
             bool targetChanged;
@@ -667,7 +668,7 @@ internal sealed class LanWatchSession : IDisposable
                     .Where(c => !string.IsNullOrWhiteSpace(c.Text)
                                 && string.IsNullOrWhiteSpace(c.Zh)
                                 && !PreviewTextSanitize.IsPlaceholderText(c.Text))
-                    .Take(8)
+                    .Take(batchSize)
                     .ToList();
             }
 

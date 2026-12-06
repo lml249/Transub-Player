@@ -1268,7 +1268,16 @@ velocidad [ / ] · pantalla completa F/F11/Intro · arriba T · ayuda F1
     <sys:String x:Key="Str.Settings.ExternalApi.Headers">Encabezados HTTP personalizados (opcional)</sys:String>
     <sys:String x:Key="Str.Settings.ExternalApi.HeadersHint">Déjelo vacío si no es necesario. Un Header-Name: Value por línea (también admite objeto JSON), p. ej. User-Agent: opencode/1.0.</sys:String>
     <sys:String x:Key="Str.Settings.ExternalApi.LocalInstallSkipped">La API de traducción externa está activada; no es necesario descargar ni instalar modelos locales.</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.TranslateOffHint">Nota: «Activar traducción en tiempo real» está desactivado, por lo que la API externa no se aplicará. Actívelo en General.</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingMode">Control de razonamiento (opcional)</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingModeHint">Si un modelo de razonamiento (p. ej. DeepSeek V4/V4.1, Qwen3) devuelve texto vacío o agota el tiempo, seleccione la opción adecuada para desactivar el razonamiento.</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingMode.Default">Predeterminado (sin parámetro adicional)</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingMode.ThinkingDisabled">Desactivar razonamiento (DeepSeek: thinking=disabled)</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingMode.ReasoningNone">Desactivar razonamiento (OpenAI: reasoning_effort=none)</sys:String>
+    <sys:String x:Key="Str.Settings.ExternalApi.ThinkingMode.EnableThinkingFalse">Desactivar razonamiento (Qwen/GLM: enable_thinking=false)</sys:String>
     <sys:String x:Key="Str.Wizard.Install.MtExternalReady">Traducción: API externa (lista)</sys:String>
     <sys:String x:Key="Str.Wizard.Install.MtExternalIncomplete">Traducción: API externa (configure la URL y el modelo en Configuración → Avanzado)</sys:String>
+    <sys:String x:Key="Str.Wizard.ExternalApi.IncompleteHint">Indique una URL base de API válida (http:// o https://) y un nombre de modelo, o desmarque «Usar API externa compatible con OpenAI».</sys:String>
+    <sys:String x:Key="Str.Wizard.Done.MtExternalOk">Traducción: API externa (modelo: {0}, punto final: {1})</sys:String>
 
 </ResourceDictionary>

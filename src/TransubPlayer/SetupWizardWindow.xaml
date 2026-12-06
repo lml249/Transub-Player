@@ -294,7 +294,46 @@
                                 BorderThickness="{TemplateBinding BorderThickness}"
                                 CornerRadius="7">
                             <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}"
-                                          VerticalAlignment="Center"/>
+                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="#CBD5E1"/>
+                            </Trigger>
+                            <Trigger Property="IsFocused" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource AccentBrush}"/>
+                                <Setter TargetName="bd" Property="Background" Value="White"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.5"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="PasswordBox">
+            <Setter Property="OverridesDefaultStyle" Value="True"/>
+            <Setter Property="Background" Value="{StaticResource FieldBgBrush}"/>
+            <Setter Property="Foreground" Value="{StaticResource TextBrush}"/>
+            <Setter Property="BorderBrush" Value="{StaticResource LineBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="{StaticResource FieldPadding}"/>
+            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="CaretBrush" Value="{StaticResource AccentBrush}"/>
+            <Setter Property="Height" Value="{StaticResource FieldHeight}"/>
+            <Setter Property="MinHeight" Value="{StaticResource FieldHeight}"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="PasswordBox">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="7">
+                            <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}"
+                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
@@ -459,6 +498,63 @@
                                             MaxWidth="320" HorizontalAlignment="Left">
                                     <TextBlock Style="{StaticResource FieldLabel}" Text="{loc:Loc Settings.TranslateTarget}"/>
                                     <ComboBox x:Name="TranslateTargetBox" SelectionChanged="Pref_Changed"/>
+                                </StackPanel>
+                                <CheckBox x:Name="ExternalApiEnabledBox"
+                                          Content="{loc:Loc Settings.ExternalApi.Enable}"
+                                          Checked="Pref_Changed" Unchecked="Pref_Changed"/>
+                                <StackPanel x:Name="ExternalApiPanel" Visibility="Collapsed" Margin="0,0,0,12">
+                                    <TextBlock Style="{StaticResource Hint}" Text="{loc:Loc Settings.ExternalApi.Hint}"/>
+                                    <UniformGrid Columns="2">
+                                        <StackPanel Style="{StaticResource FieldCell}">
+                                            <TextBlock Style="{StaticResource FieldLabel}" Text="{loc:Loc Settings.ExternalApi.BaseUrl}"/>
+                                            <TextBox x:Name="ExternalApiBaseUrlBox" TextChanged="ExternalApiInput_Changed"/>
+                                        </StackPanel>
+                                        <StackPanel Style="{StaticResource FieldCell}" Margin="0,0,0,14">
+                                            <TextBlock Style="{StaticResource FieldLabel}" Text="{loc:Loc Settings.ExternalApi.Model}"/>
+                                            <TextBox x:Name="ExternalApiModelBox" TextChanged="ExternalApiInput_Changed"/>
+                                        </StackPanel>
+                                    </UniformGrid>
+                                    <TextBlock Style="{StaticResource Hint}" Text="{loc:Loc Settings.ExternalApi.EndpointHint}" Margin="0,-6,0,10"/>
+                                    <StackPanel Style="{StaticResource FieldCell}" MaxWidth="420" HorizontalAlignment="Left" Margin="0,0,0,12">
+                                        <TextBlock Style="{StaticResource FieldLabel}" Text="{loc:Loc Settings.ExternalApi.ApiKey}"/>
+                                        <PasswordBox x:Name="ExternalApiKeyBox" PasswordChanged="ExternalApiInput_Changed"/>
+                                    </StackPanel>
+                                    <StackPanel Style="{StaticResource FieldCell}" MaxWidth="420" HorizontalAlignment="Left" Margin="0,0,0,12">
+                                        <TextBlock Style="{StaticResource FieldLabel}" Text="{loc:Loc Settings.ExternalApi.ThinkingMode}"/>
+                                        <ComboBox x:Name="ExternalApiThinkingModeBox" SelectionChanged="ExternalApiInput_Changed"/>
+                                        <TextBlock Style="{StaticResource Hint}" Text="{loc:Loc Settings.ExternalApi.ThinkingModeHint}" Margin="0,4,0,0"/>
+                                    </StackPanel>
+                                    <StackPanel Style="{StaticResource FieldCell}" Margin="0,0,0,12">
+                                        <TextBlock Style="{StaticResource FieldLabel}" Text="{loc:Loc Settings.ExternalApi.Headers}"/>
+                                        <TextBox x:Name="ExternalApiHeadersBox"
+                                                 TextChanged="ExternalApiInput_Changed"
+                                                 AcceptsReturn="True"
+                                                 TextWrapping="Wrap"
+                                                 Height="Auto"
+                                                 MinHeight="64"
+                                                 MaxHeight="104"
+                                                 Padding="10,8"
+                                                 VerticalContentAlignment="Top"
+                                                 VerticalScrollBarVisibility="Auto"/>
+                                        <TextBlock Style="{StaticResource Hint}" Text="{loc:Loc Settings.ExternalApi.HeadersHint}" Margin="0,4,0,0"/>
+                                    </StackPanel>
+                                    <WrapPanel VerticalAlignment="Center">
+                                        <Button x:Name="TestExternalApiButton"
+                                                Content="{loc:Loc Settings.ExternalApi.TestButton}"
+                                                Click="TestExternalApi_Click"
+                                                Margin="0,0,10,0"/>
+                                        <TextBlock x:Name="ExternalApiTestStatusLabel"
+                                                   Style="{StaticResource Hint}"
+                                                   VerticalAlignment="Center"
+                                                   Margin="0"
+                                                   TextWrapping="Wrap"/>
+                                    </WrapPanel>
+                                    <TextBlock x:Name="ExternalApiValidationError"
+                                               Foreground="{StaticResource DangerBrush}"
+                                               FontSize="13"
+                                               TextWrapping="Wrap"
+                                               Margin="0,8,0,0"
+                                               Visibility="Collapsed"/>
                                 </StackPanel>
                                 <CheckBox x:Name="PlayImmediatelyBox" Content="{loc:Loc Wizard.Preferences.PlayImmediately}"
                                           Checked="Pref_Changed" Unchecked="Pref_Changed"/>
