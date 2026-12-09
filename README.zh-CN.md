@@ -20,6 +20,10 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
+> **分支说明**：本仓库 [lml249/Transub-Player](https://github.com/lml249/Transub-Player) 是基于上游开源项目 [dlsandy/Transub-Player](https://github.com/dlsandy/Transub-Player) 的个人增强分支，主要新增了**外部 OpenAI 兼容翻译 API** 支持（免下载约 2.5 GB 本机翻译模型，支持自定义 HTTP 请求头与思考控制）。
+>
+> 下载含该功能的 Windows 便携包请前往 [本分支 Releases](https://github.com/lml249/Transub-Player/releases)，配置步骤详见 [外部 OpenAI 兼容翻译 API 使用教程](docs/external-openai-api.zh-CN.md)。感谢原作者 [@dlsandy](https://github.com/dlsandy) 的出色开源工作。
+
 **打开影片，字幕就来。** 外语片、日剧、韩剧、动漫剧 —— 没有字幕也能先看。打开视频，画面立刻出来；可读字幕随后跟上。不再为看不懂和找字幕而烦恼，追剧就是如此轻松。
 
 <p align="center">
@@ -42,6 +46,9 @@
 **中 / 日 / 韩 / 英 / 西互译**  
 片源语、译文语在播放中随时切换；界面也支持西班牙语。文件名还能辅助猜测片源语。默认先求「尽快看懂」，需要时再增强。  
 后续还将更新支持更多语言。
+
+**外部 OpenAI 兼容翻译 API（本分支增强）**  
+支持直接调用 DeepSeek、OpenAI、OpenRouter、阿里云百炼、Ollama / LM Studio 或自建中转网关等 OpenAI 兼容 `/chat/completions` 接口实时翻译字幕。无需下载约 2.5 GB 本机翻译模型与 `llama-server`，不与本地 Whisper 语音识别抢占显存，并支持思考控制与自定义 HTTP 请求头。详见 [外部 OpenAI 兼容翻译 API 使用教程](docs/external-openai-api.zh-CN.md)。
 
 **直播也能播，还能录**  
 常见网络流媒体地址直接播放；想稍后回看，可一键录制到本地。
@@ -75,11 +82,11 @@
 
 ## 下载与开始
 
-1. 在 [GitHub Releases](https://github.com/dlsandy/Transub-Player/releases) 或 [GitCode Releases](https://gitcode.com/AndyDai/Transub-Player/releases) 下载（也可用软件内「检查更新」）：
-   - **安装程序**（推荐）：`TransubPlayer-*-win-x64-setup.exe`，一路下一步即可
-   - **便携包**：`TransubPlayer-*-win-x64.zip`，解压后运行 `TransubPlayer.exe`
+1. 下载发行包：
+   - **本增强分支（含外部 OpenAI 兼容翻译 API）**：前往 [lml249/Transub-Player Releases](https://github.com/lml249/Transub-Player/releases) 下载 Windows 便携包（`TransubPlayer-*-win-x64.zip`），解压后运行 `TransubPlayer.exe`；外部 API 配置详见 [外部 OpenAI 兼容翻译 API 使用教程](docs/external-openai-api.zh-CN.md)
+   - **上游原版**：可在 [GitHub Releases](https://github.com/dlsandy/Transub-Player/releases) 或 [GitCode Releases](https://gitcode.com/AndyDai/Transub-Player/releases) 下载安装程序（`TransubPlayer-*-win-x64-setup.exe`）或便携包（也可用软件内「检查更新」）
 2. 若 SmartScreen 提示「已保护你的电脑」，点「更多信息」→「仍要运行」
-3. 按首次配置向导完成推荐设置（可顺带关联常见视频格式）
+3. 按首次配置向导完成推荐设置（可顺带关联常见视频格式；如勾选并配置外部翻译 API，将自动跳过本机翻译模型下载）
 4. 打开或拖入影片；若尚未安装识别 / 翻译模型，按提示下载后即可边看边出字幕
 
 > 同文件夹里若已有字幕文件，会优先直接加载；需要时也可改回「边看边出」。  
@@ -125,7 +132,7 @@
 | 外壳 / 界面 | WPF |
 | 画面渲染 | mpv |
 | 语音识别 | 内嵌 Whisper（whisper.cpp / GGML turbo，按需下载） |
-| 翻译 | llama-server + Hy-MT GGUF（按需） |
+| 翻译 | llama-server + 本地 GGUF（按需），或外部 OpenAI 兼容 API（[使用教程](docs/external-openai-api.zh-CN.md)） |
 
 
 主路径：**打开本地片 → 尽快看到可读字幕 → 译文可降级 → 关掉就干净。**

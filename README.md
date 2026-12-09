@@ -20,6 +20,10 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | Español
 
+> **Fork Notice**: This repository ([lml249/Transub-Player](https://github.com/lml249/Transub-Player)) is an enhanced fork of [dlsandy/Transub-Player](https://github.com/dlsandy/Transub-Player), adding **External OpenAI-Compatible Translation API** support (skip the ~2.5 GB local translation model download, with custom HTTP headers and thinking control).
+>
+> Grab the Windows portable build from [this fork's Releases](https://github.com/lml249/Transub-Player/releases) and see the [External OpenAI-Compatible Translation API Guide](docs/external-openai-api.md). Full credit and thanks to the upstream author [@dlsandy](https://github.com/dlsandy).
+
 **Open a video. Subtitles follow.**
 
 Foreign films, dramas, anime — watch first, even without a subtitle file.  
@@ -45,6 +49,9 @@ Casual viewing? Switch to translation. Learning? Switch to dual. If translation 
 **Chinese / Japanese / Korean / English / Spanish**  
 Change source and target languages while playing; Spanish UI is available too. The file name can help guess the source language. Defaults aim for “understand quickly,” with room to upgrade later.  
 More languages are planned.
+
+**External OpenAI-Compatible Translation API (Fork Enhancement)**  
+Translate live subtitles directly via any OpenAI-compatible `/chat/completions` endpoint (DeepSeek, OpenAI, OpenRouter, DashScope, local Ollama / LM Studio, or custom gateways). Skips downloading the ~2.5 GB local translation model and `llama-server`, avoids GPU contention with local Whisper, and supports thinking control plus custom HTTP headers. See the [External OpenAI-Compatible Translation API Guide](docs/external-openai-api.md).
 
 **Streams play — and record**  
 Open common network stream URLs directly. Want to rewatch later? Record to local storage in one step.
@@ -78,11 +85,11 @@ For publish-ready Chinese subtitles, full cleanup, and QC, use the companion pro
 
 ## Download & start
 
-1. Get a release from [GitHub Releases](https://github.com/dlsandy/Transub-Player/releases) or [GitCode Releases](https://gitcode.com/AndyDai/Transub-Player/releases) (or use **Check for updates** in the app):
-   - **Installer** (recommended): `TransubPlayer-*-win-x64-setup.exe` — next, next, done
-   - **Portable**: `TransubPlayer-*-win-x64.zip` — unzip and run `TransubPlayer.exe`
+1. Download a release:
+   - **This enhanced fork (with External OpenAI-Compatible Translation API)**: Download the Windows portable zip (`TransubPlayer-*-win-x64.zip`) from [lml249/Transub-Player Releases](https://github.com/lml249/Transub-Player/releases), unzip, and run `TransubPlayer.exe`. See the [External OpenAI-Compatible Translation API Guide](docs/external-openai-api.md) for setup details.
+   - **Upstream original**: Get the installer (`TransubPlayer-*-win-x64-setup.exe`) or portable zip from [GitHub Releases](https://github.com/dlsandy/Transub-Player/releases) or [GitCode Releases](https://gitcode.com/AndyDai/Transub-Player/releases) (or use **Check for updates** in the app).
 2. If SmartScreen says Windows protected your PC, choose **More info** → **Run anyway**
-3. Finish the first-run setup wizard (you can associate common video formats)
+3. Finish the first-run setup wizard (you can associate common video formats; enabling and configuring an external translation API automatically skips local translation model downloads)
 4. Open or drop a video; if recognition / translation models aren’t installed yet, follow the prompts — then live subtitles start
 
 > If a subtitle file already sits next to the video, it loads first; you can switch back to live subtitles anytime.  
@@ -128,7 +135,7 @@ More options live in the context menu and Settings (UI language, file associatio
 | Shell / UI | WPF |
 | Video | mpv |
 | Speech recognition | Built-in Whisper (whisper.cpp / GGML turbo, download on demand) |
-| Translation | llama-server + Hy-MT GGUF (on demand) |
+| Translation | llama-server + local GGUF (on demand), or External OpenAI-compatible API ([Guide](docs/external-openai-api.md)) |
 
 
 Main path: **open a local video → readable subtitles ASAP → translation can fall back → quit clean.**
